@@ -1,0 +1,589 @@
+extends RigidBody3D
+class_name RallyCar
+## Prototype rally car controller (raycast suspension + tire forces).
+## Incrementally adopting ideas from Vehicle Fundamentals (prototypeeverything.com):
+## - fixed-step physics (1000 Hz target from GDD)
+## - one body snapshot per step
+## - wheel rolling / own-spin states
+## - tire force with relaxation and torque limit
+## - rolling resistance as body force
+## Production target (GDD): GDExtension C++ at 500-1000 Hz with Magic Formula tire.
+
+signal reset_requested
+
+@export_group("Car")
+@export var car_name: String = "Kern 1600 (VAZ-21083)"
+@export var mass_kg: float = 945.0
+@export var center_of_mass_offset: Vector3 = Vector3(0.0, -0.22, 0.0)
+@export var max_steer_deg: float = 35.0
+@export var steer_speed: float = 4.5
+@export var steer_return_speed: float = 6.0
+
+@export_group("Engine")
+@export var max_rpm: float = 6200.0
+@export var idle_rpm: float = 850.0
+@export var peak_torque_nm: float = 106.0
+## Simplified torque curve factors at normalized RPM (0..1)
+@export var torque_curve: PackedFloat32Array = PackedFloat32Array([0.45, 0.62, 0.78, 0.90, 1.0, 0.98, 0.90, 0.75])
+## gear index: 0=R, 1=N, 2..=forward gears
+@export var gear_ratios: PackedFloat32Array = PackedFloat32Array([-3.53, 0.0, 3.636, 1.95, 1.357, 0.941, 0.784])
+@export var final_drive: float = 3.94
+@export var drivetrain_efficiency: float = 0.90
+@export var drive_layout: String = "FWD" # FWD, RWD, AWD
+
+@export_group("Brakes")
+@export var max_brake_torque: float = 2600.0
+@export var handbrake_torque: float = 2200.0
+@export var brake_bias_front: float = 0.68
+
+@export_group("Wheels")
+@export var wheel_radius: float = 0.288
+@export var wheel_mass_kg: float = 14.0
+@export var suspension_rest_length: float = 0.38
+@export var suspension_stiffness: float = 32000.0
+@export var suspension_damping: float = 3400.0
+@export var suspension_travel: float = 0.18
+@export var lateral_grip: float = 0.95
+@export var longitudinal_grip: float = 1.0
+@export var rolling_resistance_coefficient: float = 0.016
+
+@export_group("Tire / Rim")
+## Tire size format: 175/70R13
+@export var tire_size: String = "175/70R13"
+## Rim size format: 5.5x13 ET35 4x98
+@export var rim_size: String = "5.0x13 ET35 4x98"
+
+@export_group("Aero")
+@export var drag_coefficient: float = 0.468
+@export var frontal_area: float = 1.8
+## Rear-axle downforce from reference: 5.3 kg at 72 km/h (21.4 kg at 144 km/h).
+@export var rear_downforce_kg_at_72kmh: float = 5.3
+@export var rear_axle_local_z: float = 1.25
+
+# Runtime state
+var throttle_input: float = 0.0
+var brake_input: float = 0.0
+var steer_input: float = 0.0
+var handbrake_input: float = 0.0
+var steer_angle_rad: float = 0.0
+
+# Raw inputs (before assists) for debug HUD
+var steer_input_raw: float = 0.0
+var throttle_input_raw: float = 0.0
+var brake_input_raw: float = 0.0
+var clutch_input_raw: float = 1.0
+
+var current_gear: int = 2 # 1st
+var engine_rpm: float = 900.0
+var clutch: float = 1.0 # 1 = engaged
+
+# Per-wheel state
+var wheel_angular_vel: Array[float] = [0.0, 0.0, 0.0, 0.0] # rad/s FL, FR, RL, RR
+var wheel_contact: Array[bool] = [false, false, false, false]
+var wheel_normal_force: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var wheel_long_grip_state: Array[float] = [0.0, 0.0, 0.0, 0.0] # relaxed mu_x
+var wheel_lat_grip_state: Array[float] = [0.0, 0.0, 0.0, 0.0]  # relaxed mu_y
+var wheel_has_own_spin: Array[bool] = [false, false, false, false]
+var last_wheel_hit_pos: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO]
+
+var speed_mps: float = 0.0
+var grounded: bool = false
+
+# Debug telemetry
+var dbg_drive_force_total: float = 0.0
+var dbg_long_force_total: float = 0.0
+var dbg_lat_force_total: float = 0.0
+var dbg_rr_force_total: float = 0.0
+
+# Cached body snapshot (one per physics step)
+var _body_pos: Vector3 = Vector3.ZERO
+var _body_basis: Basis = Basis.IDENTITY
+var _body_linear_vel: Vector3 = Vector3.ZERO
+var _body_angular_vel: Vector3 = Vector3.ZERO
+
+@onready var wheel_nodes: Array[RayCast3D] = [
+	$Wheels/FL,
+	$Wheels/FR,
+	$Wheels/RL,
+	$Wheels/RR,
+]
+@onready var wheel_visuals: Array[Node3D] = [
+	$Wheels/FL/WheelPivot,
+	$Wheels/FR/WheelPivot,
+	$Wheels/RL/WheelPivot,
+	$Wheels/RR/WheelPivot,
+]
+
+
+func _ready() -> void:
+	add_to_group("player_car")
+	mass = mass_kg
+	center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
+	center_of_mass = center_of_mass_offset
+	linear_damp_mode = RigidBody3D.DAMP_MODE_REPLACE
+	angular_damp_mode = RigidBody3D.DAMP_MODE_REPLACE
+	linear_damp = 0.0
+	angular_damp = 0.5
+	_setup_wheels_from_specs()
+	for ray: RayCast3D in wheel_nodes:
+		ray.enabled = true
+		ray.target_position = Vector3(0.0, -(suspension_rest_length + suspension_travel + wheel_radius), 0.0)
+		ray.add_exception(self)
+		ray.hit_from_inside = false
+	GameState.start_stage()
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed("shift_up"):
+		shift_up()
+	elif event.is_action_pressed("shift_down"):
+		shift_down()
+	elif event.is_action_pressed("reset_car"):
+		request_reset()
+
+
+func _physics_process(delta: float) -> void:
+	_capture_body_snapshot()
+	_read_inputs(delta)
+	_update_steering(delta)
+	_update_drivetrain(delta)
+	_apply_wheel_forces(delta)
+	_apply_aero()
+	speed_mps = linear_velocity.length()
+	grounded = wheel_contact.has(true)
+	_auto_shift_simple()
+
+	_debug_timer += delta
+	if debug_auto_drive and _debug_timer >= 1.0:
+		_debug_timer = 0.0
+		var yaw_rate := angular_velocity.y
+		var local_vel := global_transform.basis.inverse() * linear_velocity
+		print("[DBG] t=%.1f gear=%s rpm=%.0f spd=%.1f thr=%.2f yaw=%.3f lat=%.2f drvF=%.0f longF=%.0f rr=%.0f g=%s" % [
+			GameState.stage_time_sec, get_gear_label(), engine_rpm, get_gearbox_speed_kmh(), throttle_input, yaw_rate, local_vel.x, dbg_drive_force_total, dbg_long_force_total, dbg_rr_force_total, str(grounded)
+		])
+
+
+func _capture_body_snapshot() -> void:
+	_body_pos = global_position
+	_body_basis = global_transform.basis
+	_body_linear_vel = linear_velocity
+	_body_angular_vel = angular_velocity
+
+
+func _setup_wheels_from_specs() -> void:
+	# Apply tire/rim spec to procedural wheel models and sync physics radius.
+	var wheel_models: Array[Node] = [
+		get_node_or_null("Wheels/FL/WheelPivot/WheelModel"),
+		get_node_or_null("Wheels/FR/WheelPivot/WheelModel"),
+		get_node_or_null("Wheels/RL/WheelPivot/WheelModel"),
+		get_node_or_null("Wheels/RR/WheelPivot/WheelModel"),
+	]
+	var spec_applied := false
+	for i in wheel_models.size():
+		var wm := wheel_models[i]
+		if wm == null:
+			continue
+		if wm.has_method("set_from_tire_string"):
+			wm.call("set_from_tire_string", tire_size)
+		if wm.has_method("set_from_rim_string"):
+			wm.call("set_from_rim_string", rim_size)
+		# Mirror left-side wheels so bolts face outward.
+		if i == 0 or i == 2:
+			wm.scale = Vector3(-1.0, 1.0, 1.0)
+		else:
+			wm.scale = Vector3(1.0, 1.0, 1.0)
+		if wm.has_method("rebuild"):
+			wm.call("rebuild")
+		if not spec_applied and wm.has_method("get_outer_radius_m"):
+			wheel_radius = float(wm.call("get_outer_radius_m"))
+			spec_applied = true
+
+	# Keep suspension geometry consistent with tire radius.
+	suspension_rest_length = maxf(suspension_rest_length, wheel_radius + 0.05)
+
+
+var _debug_timer: float = 0.0
+@export var debug_auto_drive: bool = false
+
+func _read_inputs(delta: float) -> void:
+	throttle_input_raw = Input.get_action_strength("throttle")
+	brake_input_raw = Input.get_action_strength("brake")
+	handbrake_input = Input.get_action_strength("handbrake")
+
+	throttle_input = throttle_input_raw
+	brake_input = brake_input_raw
+	if debug_auto_drive:
+		throttle_input_raw = 1.0
+		throttle_input = 1.0
+		brake_input_raw = 0.0
+		brake_input = 0.0
+
+	var steer_axis := Input.get_action_strength("steer_right") - Input.get_action_strength("steer_left")
+	steer_input_raw = steer_axis
+	var steer_target := steer_axis
+	if Settings.assist_steering_help:
+		steer_input = move_toward(steer_input, steer_target, (Settings.keyboard_steer_speed if absf(steer_target) > 0.01 else Settings.keyboard_steer_return) * delta)
+	else:
+		steer_input = steer_target
+	steer_input = clampf(steer_input, -1.0, 1.0)
+
+	if handbrake_input < 0.1 and Input.is_action_pressed("handbrake"):
+		handbrake_input = 1.0
+
+
+func _update_steering(delta: float) -> void:
+	var target := deg_to_rad(max_steer_deg) * -steer_input
+	var speed := steer_speed if absf(target) > absf(steer_angle_rad) else steer_return_speed
+	steer_angle_rad = move_toward(steer_angle_rad, target, speed * delta)
+	# Steering is applied to front raycasts (wheel meshes are children).
+	wheel_nodes[0].rotation.y = steer_angle_rad
+	wheel_nodes[1].rotation.y = steer_angle_rad
+
+
+func _gear_ratio() -> float:
+	if current_gear < 0 or current_gear >= gear_ratios.size():
+		return 0.0
+	return gear_ratios[current_gear] * final_drive
+
+
+func _update_drivetrain(_delta: float) -> void:
+	# Auto clutch for prototype convenience.
+	clutch_input_raw = 0.0 if current_gear == 1 else 1.0
+	if Settings.assist_auto_clutch:
+		clutch = 1.0 if current_gear != 1 else 0.0
+	else:
+		clutch = clutch_input_raw
+
+	var ratio := _gear_ratio()
+	var driven_wheels := _driven_wheel_indices()
+	var avg_wheel_omega := 0.0
+	if driven_wheels.size() > 0:
+		for i in driven_wheels:
+			avg_wheel_omega += wheel_angular_vel[i]
+		avg_wheel_omega /= float(driven_wheels.size())
+
+	# Engine RPM follows wheel speed through gear when engaged, otherwise free-revs.
+	var wheel_rpm_at_engine := absf(avg_wheel_omega * ratio) * 60.0 / TAU
+	var target_rpm := idle_rpm + throttle_input * (max_rpm - idle_rpm)
+	if absf(ratio) > 0.01 and clutch > 0.5:
+		target_rpm = clampf(maxf(wheel_rpm_at_engine, idle_rpm), idle_rpm, max_rpm)
+	else:
+		target_rpm = clampf(idle_rpm + throttle_input * (max_rpm - idle_rpm), idle_rpm, max_rpm + 500.0)
+	engine_rpm = lerpf(engine_rpm, target_rpm, 0.2)
+
+
+func _engine_torque() -> float:
+	var rpm_norm := clampf((engine_rpm - idle_rpm) / maxf(max_rpm - idle_rpm, 1.0), 0.0, 1.0)
+	var n := torque_curve.size()
+	if n == 0:
+		return peak_torque_nm * throttle_input
+	var idx_f := rpm_norm * float(n - 1)
+	var idx := int(floor(idx_f))
+	var idx2 := mini(idx + 1, n - 1)
+	var frac := idx_f - float(idx)
+	var factor: float = lerpf(float(torque_curve[idx]), float(torque_curve[idx2]), frac)
+	return peak_torque_nm * factor * throttle_input
+
+
+func _driven_wheel_indices() -> Array[int]:
+	match drive_layout:
+		"FWD":
+			return [0, 1]
+		"RWD":
+			return [2, 3]
+		"AWD":
+			return [0, 1, 2, 3]
+		_:
+			return [0, 1]
+
+
+func _wheel_inertia() -> float:
+	# Solid disc approximation: I = 0.5 * m * r^2
+	return 0.5 * wheel_mass_kg * wheel_radius * wheel_radius
+
+
+func _apply_wheel_forces(delta: float) -> void:
+	grounded = false
+	dbg_drive_force_total = 0.0
+	dbg_long_force_total = 0.0
+	dbg_lat_force_total = 0.0
+	dbg_rr_force_total = 0.0
+	for i in wheel_nodes.size():
+		_apply_single_wheel(i, delta)
+
+
+func _apply_single_wheel(index: int, delta: float) -> void:
+	var ray := wheel_nodes[index]
+	var is_front := index < 2
+	ray.force_raycast_update()
+	wheel_contact[index] = false
+	wheel_normal_force[index] = 0.0
+
+	var drive_torque := _drive_torque_for_wheel(index)
+	var brake_torque := _brake_torque_for_wheel(index, is_front)
+	var inertia := _wheel_inertia()
+
+	if not ray.is_colliding():
+		# In air: no tire force, wheel coasts down (small drag), suspension unloaded.
+		wheel_has_own_spin[index] = true
+		var air_drag_torque := 5.0
+		wheel_angular_vel[index] = move_toward(wheel_angular_vel[index], 0.0, (air_drag_torque / maxf(inertia, 0.001)) * delta)
+		wheel_angular_vel[index] = move_toward(wheel_angular_vel[index], 0.0, (brake_torque / maxf(inertia, 0.001)) * delta)
+		wheel_long_grip_state[index] = 0.0
+		wheel_lat_grip_state[index] = 0.0
+		_update_wheel_visual(index, suspension_rest_length)
+		return
+
+	grounded = true
+	wheel_contact[index] = true
+	var hit_point := ray.get_collision_point()
+	var hit_normal := ray.get_collision_normal()
+	last_wheel_hit_pos[index] = hit_point
+
+	var ray_origin := ray.global_position
+	var distance := ray_origin.distance_to(hit_point) - wheel_radius
+	var compression := clampf(suspension_rest_length - distance, 0.0, suspension_travel)
+
+	# Suspension spring + damper (along contact normal).
+	var contact_vel := _point_velocity(hit_point)
+	var vel_along_normal := hit_normal.dot(contact_vel)
+	var spring_force := suspension_stiffness * compression
+	var damper_force := suspension_damping * (-vel_along_normal)
+	var suspension_force := maxf(spring_force + damper_force, 0.0)
+	wheel_normal_force[index] = suspension_force
+	apply_force(hit_normal * suspension_force, hit_point - _body_pos)
+
+	# Tire directions in ground plane.
+	var wheel_basis := ray.global_transform.basis
+	var forward := (-wheel_basis.z - hit_normal * (-wheel_basis.z).dot(hit_normal)).normalized()
+	var right := (wheel_basis.x - hit_normal * wheel_basis.x.dot(hit_normal)).normalized()
+	if forward.length_squared() < 0.0001:
+		forward = (-_body_basis.z).slide(hit_normal).normalized()
+	if right.length_squared() < 0.0001:
+		right = (_body_basis.x).slide(hit_normal).normalized()
+
+	var v_forward := forward.dot(contact_vel)
+	var v_right := right.dot(contact_vel)
+	var v_slip_long := wheel_angular_vel[index] * wheel_radius - v_forward
+	var v_slip_lat := v_right
+	var speed_ref := maxf(absf(v_forward), 0.5)
+
+	# --- Tire slip / grip (simplified, Vehicle Fundamentals-inspired) ---
+	var slip_ratio: float = clampf(v_slip_long / speed_ref, -1.5, 1.5)
+	var slip_angle: float = atan2(v_slip_lat, maxf(absf(v_forward), 0.8))
+
+	# Lateral grip from slip angle (with low-speed fade).
+	var target_lat_grip: float = -lateral_grip * _slip_curve(slip_angle * 4.5)
+	var low_speed_fade: float = clampf(absf(v_forward) / 1.5, 0.0, 1.0)
+	target_lat_grip *= low_speed_fade
+	var lat_step: float = clampf(absf(v_slip_lat) / 0.35, 0.0, 1.0)
+	wheel_lat_grip_state[index] = lerpf(wheel_lat_grip_state[index], target_lat_grip, lat_step)
+	var lat_force: float = wheel_lat_grip_state[index] * suspension_force
+
+	# Longitudinal force: deliver drive torque when rolling, use slip curve when spinning/braking.
+	var max_grip_force: float = longitudinal_grip * suspension_force
+	var long_force: float = 0.0
+	var desired_drive_force: float = drive_torque / maxf(wheel_radius, 0.001)
+
+	if brake_torque > 0.01 and absf(throttle_input) < 0.05:
+		# Braking: oppose motion.
+		var brake_dir: float = -signf(v_forward) if absf(v_forward) > 0.5 else -signf(wheel_angular_vel[index])
+		var brake_force: float = brake_dir * minf(brake_torque / maxf(wheel_radius, 0.001), max_grip_force)
+		var brake_step: float = clampf(absf(v_forward) / 0.5, 0.0, 1.0)
+		wheel_long_grip_state[index] = lerpf(wheel_long_grip_state[index], brake_force / maxf(suspension_force, 0.001), maxf(brake_step, 0.15))
+		long_force = clampf(wheel_long_grip_state[index] * suspension_force, -max_grip_force, max_grip_force)
+	elif wheel_has_own_spin[index] and absf(slip_ratio) > 0.12:
+		# Spinning wheel: slip-curve limited force.
+		var target_long_grip: float = longitudinal_grip * _slip_curve(slip_ratio * 6.0)
+		var long_step: float = clampf(absf(v_slip_long) / 0.5, 0.0, 1.0)
+		wheel_long_grip_state[index] = lerpf(wheel_long_grip_state[index], target_long_grip, long_step)
+		long_force = clampf(wheel_long_grip_state[index] * suspension_force, -max_grip_force, max_grip_force)
+	else:
+		# Rolling: pass drive torque through to road, limited by grip.
+		long_force = clampf(desired_drive_force, -max_grip_force, max_grip_force)
+		wheel_long_grip_state[index] = long_force / maxf(suspension_force, 0.001)
+
+	# Simple friction circle clamp.
+	var combined: Vector2 = Vector2(long_force, lat_force)
+	var limit_force: float = max_grip_force * 1.05
+	if combined.length() > limit_force:
+		combined = combined.normalized() * limit_force
+		long_force = combined.x
+		lat_force = combined.y
+	# Rolling resistance as a body force (not wheel torque), faded in at low speed.
+	var rr_speed_fade := clampf(absf(v_forward) / 0.3, 0.0, 1.0)
+	var rolling_resistance := -rolling_resistance_coefficient * suspension_force * signf(v_forward) * rr_speed_fade
+
+	# Apply tire forces at contact point.
+	var force := forward * (long_force + rolling_resistance) + right * lat_force
+	apply_force(force, hit_point - _body_pos)
+
+	# Debug
+	dbg_long_force_total += long_force
+	dbg_lat_force_total += lat_force
+	dbg_rr_force_total += rolling_resistance
+	dbg_drive_force_total += desired_drive_force
+
+	# --- Wheel spin / rotation update ---
+	var tire_long_force_for_wheel := long_force # reaction through radius
+	var spinning := wheel_has_own_spin[index]
+	var over_torque := absf(drive_torque) > (1.25 * longitudinal_grip * suspension_force * wheel_radius)
+	if spinning:
+		# Own spin: integrate against inertia.
+		var spin := wheel_angular_vel[index]
+		spin += ((drive_torque - tire_long_force_for_wheel * wheel_radius) / maxf(inertia, 0.001)) * delta
+		# Relax back toward road speed when not overloaded.
+		if not over_torque and absf(v_forward) > 0.5:
+			var road_omega := v_forward / maxf(wheel_radius, 0.001)
+			spin = move_toward(spin, road_omega, 30.0 * delta)
+		wheel_angular_vel[index] = spin
+		if not over_torque and absf(wheel_angular_vel[index] * wheel_radius - v_forward) < maxf(0.2 * absf(v_forward), 1.0):
+			spinning = false
+	else:
+		# Rolling: wheel follows road speed plus small drive contribution.
+		wheel_angular_vel[index] = v_forward / maxf(wheel_radius, 0.001) + (drive_torque / maxf(inertia, 0.001)) * delta
+		if over_torque and throttle_input > 0.2:
+			spinning = true
+			wheel_angular_vel[index] += (drive_torque / maxf(inertia, 0.001)) * delta
+
+	# Brake comes last: can stop wheel but not reverse it.
+	wheel_angular_vel[index] = move_toward(wheel_angular_vel[index], 0.0, (brake_torque / maxf(inertia, 0.001)) * delta)
+	wheel_has_own_spin[index] = spinning or absf(v_forward) < 0.2
+
+	# Update visual
+	_update_wheel_visual(index, distance)
+
+
+func _drive_torque_for_wheel(index: int) -> float:
+	var ratio := _gear_ratio()
+	if absf(ratio) < 0.001 or clutch < 0.5:
+		return 0.0
+	var driven := _driven_wheel_indices()
+	if not (index in driven):
+		return 0.0
+	return _engine_torque() * ratio * drivetrain_efficiency / float(maxi(driven.size(), 1))
+
+
+func _brake_torque_for_wheel(index: int, is_front: bool) -> float:
+	var brake_front := max_brake_torque * brake_bias_front
+	var brake_rear := max_brake_torque * (1.0 - brake_bias_front)
+	var brake_torque := brake_front * brake_input if is_front else brake_rear * brake_input
+	if not is_front and handbrake_input > 0.05:
+		brake_torque = maxf(brake_torque, handbrake_torque * handbrake_input)
+	return brake_torque
+
+
+func _slip_curve(x: float) -> float:
+	# Smooth S-curve with saturation, cheap Magic-Formula-like shape for prototype.
+	return tanh(x * 0.9) * 1.05 - 0.08 * x * exp(-absf(x))
+
+
+func _point_velocity(world_point: Vector3) -> Vector3:
+	return _body_linear_vel + _body_angular_vel.cross(world_point - _body_pos)
+
+
+func _update_wheel_visual(index: int, suspension_distance: float) -> void:
+	var pivot := wheel_visuals[index]
+	var target_y := -clampf(suspension_distance, suspension_rest_length - suspension_travel, suspension_rest_length + suspension_travel)
+	pivot.position.y = target_y
+	# Spin around local X (axle). WheelPivot is child of raycast, so steering is inherited.
+	var dt := 1.0 / float(Engine.physics_ticks_per_second)
+	pivot.rotate_x(wheel_angular_vel[index] * dt)
+
+
+func _apply_aero() -> void:
+	var v := linear_velocity.length()
+	if v < 0.1:
+		return
+	var v_sq := v * v
+	var drag_mag := 0.5 * 1.225 * drag_coefficient * frontal_area * v_sq
+	var drag_dir := -linear_velocity.normalized()
+	apply_central_force(drag_dir * drag_mag)
+
+	# Rear-axle downforce (VAZ-2108 reference): 5.3 kg at 72 km/h, scales with v^2.
+	# 72 km/h = 20 m/s => F = 5.3 * 9.81 = 51.993 N.
+	var ref_speed := 20.0 # m/s (72 km/h)
+	var rear_downforce_n := rear_downforce_kg_at_72kmh * 9.81 * (v_sq / (ref_speed * ref_speed))
+	var down_dir := -global_transform.basis.y.normalized() # push into road
+	var rear_axle_world := global_transform * Vector3(0.0, 0.0, rear_axle_local_z)
+	apply_force(down_dir * rear_downforce_n, rear_axle_world - global_position)
+
+
+func shift_up() -> void:
+	var max_gear := gear_ratios.size() - 1
+	if current_gear == 0:
+		current_gear = 1 # R -> N
+	elif current_gear == 1:
+		current_gear = 2 # N -> 1st
+	elif current_gear < max_gear:
+		current_gear += 1
+
+
+func shift_down() -> void:
+	if current_gear > 2:
+		current_gear -= 1
+	elif current_gear == 2:
+		current_gear = 1 # 1st -> N
+	elif current_gear == 1:
+		current_gear = 0 # N -> R
+	elif current_gear == 0:
+		current_gear = 1
+
+
+func get_gear_label() -> String:
+	if current_gear == 0:
+		return "R"
+	if current_gear == 1:
+		return "N"
+	return str(current_gear - 1)
+
+
+func get_speed_kmh() -> float:
+	return speed_mps * 3.6
+
+
+func get_gearbox_speed_kmh() -> float:
+	# Speed from drivetrain/wheel rotation (gearbox output side): reflects wheel spin in air.
+	var wheels := _driven_wheel_indices()
+	if wheels.is_empty():
+		wheels = [0, 1, 2, 3]
+	var avg_omega := 0.0
+	for i in wheels:
+		avg_omega += absf(wheel_angular_vel[i])
+	avg_omega /= float(wheels.size())
+	return avg_omega * wheel_radius * 3.6
+
+
+func get_rpm() -> float:
+	return engine_rpm
+
+
+func request_reset() -> void:
+	emit_signal("reset_requested")
+
+
+func reset_to_transform(t: Transform3D) -> void:
+	global_transform = t
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	engine_rpm = idle_rpm
+	for i in wheel_angular_vel.size():
+		wheel_angular_vel[i] = 0.0
+		wheel_long_grip_state[i] = 0.0
+		wheel_lat_grip_state[i] = 0.0
+		wheel_has_own_spin[i] = false
+	steer_angle_rad = 0.0
+	steer_input = 0.0
+
+
+func _auto_shift_simple() -> void:
+	# Prototype convenience: simple auto up/down shift by RPM.
+	if not Settings.assist_auto_clutch:
+		return
+	if current_gear <= 1:
+		return # N or R
+	var max_gear := gear_ratios.size() - 1
+	if engine_rpm > max_rpm - 300.0 and current_gear < max_gear:
+		shift_up()
+	elif engine_rpm < 1800.0 and current_gear > 2:
+		shift_down()
