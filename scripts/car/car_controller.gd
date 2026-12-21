@@ -24,16 +24,17 @@ signal reset_requested
 @export var idle_rpm: float = 850.0
 @export var peak_torque_nm: float = 106.0
 ## Simplified torque curve factors at normalized RPM (0..1)
-@export var torque_curve: PackedFloat32Array = PackedFloat32Array([0.45, 0.62, 0.78, 0.90, 1.0, 0.98, 0.90, 0.75])
+@export var torque_curve: PackedFloat32Array = PackedFloat32Array([0.62, 0.80, 0.92, 0.99, 1.0, 0.98, 0.90, 0.74])
 ## gear index: 0=R, 1=N, 2..=forward gears
 @export var gear_ratios: PackedFloat32Array = PackedFloat32Array([-3.53, 0.0, 3.636, 1.95, 1.357, 0.941, 0.784])
 @export var final_drive: float = 3.94
 @export var drivetrain_efficiency: float = 0.90
 @export var drive_layout: String = "FWD" # FWD, RWD, AWD
+@export var shift_time_sec: float = 0.35
 
 @export_group("Brakes")
-@export var max_brake_torque: float = 2600.0
-@export var handbrake_torque: float = 2200.0
+@export var max_brake_torque: float = 850.0
+@export var handbrake_torque: float = 1600.0
 @export var brake_bias_front: float = 0.68
 
 @export_group("Wheels")
@@ -45,7 +46,7 @@ signal reset_requested
 @export var suspension_travel: float = 0.18
 @export var lateral_grip: float = 0.95
 @export var longitudinal_grip: float = 1.0
-@export var rolling_resistance_coefficient: float = 0.016
+@export var rolling_resistance_coefficient: float = 0.015
 
 @export_group("Tire / Rim")
 ## Tire size format: 175/70R13
@@ -56,9 +57,13 @@ signal reset_requested
 @export_group("Aero")
 @export var drag_coefficient: float = 0.468
 @export var frontal_area: float = 1.8
-## Rear-axle downforce from reference: 5.3 kg at 72 km/h (21.4 kg at 144 km/h).
-@export var rear_downforce_kg_at_72kmh: float = 5.3
+## Axle downforce (positive = downforce, negative = lift), Newtons at reference speed.
+## Rear: +52 N at 72 km/h (equivalent to 5.3 kg), scales with v^2.
+@export var rear_downforce_n_at_72kmh: float = 52.0
 @export var rear_axle_local_z: float = 1.25
+## Front: -152 N at 144 km/h (lift), scales with v^2.
+@export var front_downforce_n_at_144kmh: float = -152.0
+@export var front_axle_local_z: float = -1.25
 
 # Runtime state
 var throttle_input: float = 0.0
@@ -76,6 +81,8 @@ var clutch_input_raw: float = 1.0
 var current_gear: int = 2 # 1st
 var engine_rpm: float = 900.0
 var clutch: float = 1.0 # 1 = engaged
+var _shift_timer: float = 0.0
+var _pending_gear: int = -1
 
 # Per-wheel state
 var wheel_angular_vel: Array[float] = [0.0, 0.0, 0.0, 0.0] # rad/s FL, FR, RL, RR
@@ -152,6 +159,7 @@ func _physics_process(delta: float) -> void:
 	speed_mps = linear_velocity.length()
 	grounded = wheel_contact.has(true)
 	_auto_shift_simple()
+	_maybe_run_measurements(delta)
 
 	_debug_timer += delta
 	if debug_auto_drive and _debug_timer >= 1.0:
@@ -204,6 +212,24 @@ func _setup_wheels_from_specs() -> void:
 
 var _debug_timer: float = 0.0
 @export var debug_auto_drive: bool = false
+@export var debug_measure_mode: bool = false
+var debug_throttle_cmd: float = 0.0
+var debug_brake_cmd: float = 0.0
+var debug_steer_cmd: float = 0.0
+var debug_disable_auto_shift: bool = false
+
+# Measurement harness
+var _m_state: int = 0
+var _m_timer: float = 0.0
+var _m_dist: float = 0.0
+var _m_last_pos: Vector3 = Vector3.ZERO
+var _m_t0_100: float = -1.0
+var _m_t400: float = -1.0
+var _m_t1000: float = -1.0
+var _m_t60_100: float = -1.0
+var _m_t80_120: float = -1.0
+var _m_coast: float = -1.0
+var _m_brake: float = -1.0
 
 func _read_inputs(delta: float) -> void:
 	throttle_input_raw = Input.get_action_strength("throttle")
@@ -217,11 +243,18 @@ func _read_inputs(delta: float) -> void:
 		throttle_input = 1.0
 		brake_input_raw = 0.0
 		brake_input = 0.0
+	if debug_measure_mode:
+		throttle_input_raw = clampf(debug_throttle_cmd, 0.0, 1.0)
+		brake_input_raw = clampf(debug_brake_cmd, 0.0, 1.0)
+		throttle_input = throttle_input_raw
+		brake_input = brake_input_raw
 
 	var steer_axis := Input.get_action_strength("steer_right") - Input.get_action_strength("steer_left")
+	if debug_measure_mode:
+		steer_axis = debug_steer_cmd
 	steer_input_raw = steer_axis
 	var steer_target := steer_axis
-	if Settings.assist_steering_help:
+	if Settings.assist_steering_help and not debug_measure_mode:
 		steer_input = move_toward(steer_input, steer_target, (Settings.keyboard_steer_speed if absf(steer_target) > 0.01 else Settings.keyboard_steer_return) * delta)
 	else:
 		steer_input = steer_target
@@ -247,6 +280,18 @@ func _gear_ratio() -> float:
 
 
 func _update_drivetrain(_delta: float) -> void:
+	# Shift timer (power cut while shifting).
+	if _shift_timer > 0.0:
+		_shift_timer = maxf(0.0, _shift_timer - _delta)
+		clutch = 0.0
+		clutch_input_raw = 0.0
+		if _shift_timer <= 0.0 and _pending_gear >= 0:
+			current_gear = _pending_gear
+			_pending_gear = -1
+		# keep engine rpm from dropping too much during shift
+		engine_rpm = lerpf(engine_rpm, maxf(idle_rpm, engine_rpm * 0.98), 0.1)
+		return
+
 	# Auto clutch for prototype convenience.
 	clutch_input_raw = 0.0 if current_gear == 1 else 1.0
 	if Settings.assist_auto_clutch:
@@ -500,34 +545,61 @@ func _apply_aero() -> void:
 	var drag_dir := -linear_velocity.normalized()
 	apply_central_force(drag_dir * drag_mag)
 
-	# Rear-axle downforce (VAZ-2108 reference): 5.3 kg at 72 km/h, scales with v^2.
-	# 72 km/h = 20 m/s => F = 5.3 * 9.81 = 51.993 N.
-	var ref_speed := 20.0 # m/s (72 km/h)
-	var rear_downforce_n := rear_downforce_kg_at_72kmh * 9.81 * (v_sq / (ref_speed * ref_speed))
+	# Axle aero vertical forces (downforce positive, lift negative), scale with v^2.
+	# Rear: +52 N at 72 km/h (5.3 kgf). Front: -152 N at 144 km/h.
+	var rear_ref_speed := 20.0 # m/s (72 km/h)
+	var rear_downforce_n := rear_downforce_n_at_72kmh * (v_sq / (rear_ref_speed * rear_ref_speed))
 	var down_dir := -global_transform.basis.y.normalized() # push into road
 	var rear_axle_world := global_transform * Vector3(0.0, 0.0, rear_axle_local_z)
 	apply_force(down_dir * rear_downforce_n, rear_axle_world - global_position)
 
+	var front_ref_speed := 40.0 # m/s (144 km/h)
+	var front_downforce_n := front_downforce_n_at_144kmh * (v_sq / (front_ref_speed * front_ref_speed))
+	var front_axle_world := global_transform * Vector3(0.0, 0.0, front_axle_local_z)
+	apply_force(down_dir * front_downforce_n, front_axle_world - global_position)
+
 
 func shift_up() -> void:
 	var max_gear := gear_ratios.size() - 1
+	if _shift_timer > 0.0:
+		return
+	var target_gear := current_gear
 	if current_gear == 0:
-		current_gear = 1 # R -> N
+		target_gear = 1 # R -> N
 	elif current_gear == 1:
-		current_gear = 2 # N -> 1st
+		target_gear = 2 # N -> 1st
 	elif current_gear < max_gear:
-		current_gear += 1
+		target_gear = current_gear + 1
+	if target_gear != current_gear:
+		_start_shift(target_gear)
 
 
 func shift_down() -> void:
+	if _shift_timer > 0.0:
+		return
+	var target_gear := current_gear
 	if current_gear > 2:
-		current_gear -= 1
+		target_gear = current_gear - 1
 	elif current_gear == 2:
-		current_gear = 1 # 1st -> N
+		target_gear = 1 # 1st -> N
 	elif current_gear == 1:
-		current_gear = 0 # N -> R
+		target_gear = 0 # N -> R
 	elif current_gear == 0:
-		current_gear = 1
+		target_gear = 1
+	if target_gear != current_gear:
+		_start_shift(target_gear)
+
+
+func _start_shift(target_gear: int) -> void:
+	if shift_time_sec <= 0.0:
+		current_gear = target_gear
+		_pending_gear = -1
+		_shift_timer = 0.0
+		return
+	_pending_gear = target_gear
+	_shift_timer = shift_time_sec
+	# go through neutral during shift
+	current_gear = 1
 
 
 func get_gear_label() -> String:
@@ -578,6 +650,8 @@ func reset_to_transform(t: Transform3D) -> void:
 
 func _auto_shift_simple() -> void:
 	# Prototype convenience: simple auto up/down shift by RPM.
+	if debug_disable_auto_shift:
+		return
 	if not Settings.assist_auto_clutch:
 		return
 	if current_gear <= 1:
@@ -587,3 +661,173 @@ func _auto_shift_simple() -> void:
 		shift_up()
 	elif engine_rpm < 1800.0 and current_gear > 2:
 		shift_down()
+
+func _m_reset(pos: Vector3, yaw: float = 0.0) -> void:
+	global_transform = Transform3D(Basis(Vector3.UP, yaw), pos)
+	linear_velocity = Vector3.ZERO
+	angular_velocity = Vector3.ZERO
+	engine_rpm = idle_rpm
+	for i in wheel_angular_vel.size():
+		wheel_angular_vel[i] = 0.0
+		wheel_long_grip_state[i] = 0.0
+		wheel_lat_grip_state[i] = 0.0
+		wheel_has_own_spin[i] = false
+	steer_angle_rad = 0.0
+	steer_input = 0.0
+	_m_timer = 0.0
+	_m_dist = 0.0
+	_m_last_pos = global_position
+
+
+func _m_prep_speed(target_kmh: float, gear: int) -> void:
+	var yaw := 0.0
+	var pos := Vector3(600, 2.0, 600)
+	_m_reset(pos, yaw)
+	current_gear = gear
+	debug_disable_auto_shift = true
+	var wheel_omega: float = (target_kmh / 3.6) / wheel_radius
+	for i in wheel_angular_vel.size():
+		wheel_angular_vel[i] = wheel_omega
+	var forward := -global_transform.basis.z.normalized()
+	linear_velocity = forward * (target_kmh / 3.6)
+	var ratio: float = absf(float(gear_ratios[current_gear]) * final_drive)
+	engine_rpm = clampf(wheel_omega * ratio * 60.0 / TAU, idle_rpm, max_rpm)
+	_m_last_pos = global_position
+	_m_dist = 0.0
+	_m_timer = 0.0
+
+
+func _maybe_run_measurements(delta: float) -> void:
+	if not debug_measure_mode:
+		return
+	var speed_kmh := linear_velocity.length() * 3.6
+	var pos := global_position
+	var step_dist := pos.distance_to(_m_last_pos)
+	if grounded:
+		_m_dist += step_dist
+	_m_last_pos = pos
+	_m_timer += delta
+
+	match _m_state:
+		0:
+			print("[MEASURE] start")
+			_m_reset(Vector3(600, 2.0, 600), 0.0)
+			debug_disable_auto_shift = false
+			debug_throttle_cmd = 0.0
+			debug_brake_cmd = 1.0
+			_m_state = 1
+		1:
+			# settle
+			debug_throttle_cmd = 0.0
+			debug_brake_cmd = 1.0
+			if _m_timer > 1.0:
+				_m_reset(Vector3(600, 2.0, 600), 0.0)
+				debug_disable_auto_shift = false
+				debug_throttle_cmd = 1.0
+				debug_brake_cmd = 0.0
+				_m_t0_100 = -1.0
+				_m_t400 = -1.0
+				_m_t1000 = -1.0
+				_m_state = 2
+				print("[MEASURE] accel 0-100/400/1000")
+		2:
+			debug_throttle_cmd = 1.0
+			debug_brake_cmd = 0.0
+			if _m_t0_100 < 0.0 and speed_kmh >= 100.0:
+				_m_t0_100 = _m_timer
+				print("[MEASURE] 0-100: %.2f s" % _m_t0_100)
+			if _m_t400 < 0.0 and _m_dist >= 400.0:
+				_m_t400 = _m_timer
+				print("[MEASURE] 0-400m: %.2f s (%.1f km/h)" % [_m_t400, speed_kmh])
+			if _m_t1000 < 0.0 and _m_dist >= 1000.0:
+				_m_t1000 = _m_timer
+				print("[MEASURE] 0-1000m: %.2f s (%.1f km/h)" % [_m_t1000, speed_kmh])
+				_m_prep_speed(60.0, 5) # 4th gear
+				_m_state = 3
+				print("[MEASURE] prep 60-100 4th")
+			if _m_timer > 90.0:
+				print("[MEASURE] timeout accel")
+				_m_prep_speed(60.0, 5)
+				_m_state = 3
+		3:
+			# 60-100 in 4th gear (gear index 5 -> "4th")
+			debug_disable_auto_shift = true
+			current_gear = 5
+			debug_throttle_cmd = 1.0
+			debug_brake_cmd = 0.0
+			if speed_kmh >= 100.0:
+				_m_t60_100 = _m_timer
+				print("[MEASURE] 60-100 (4th): %.2f s" % _m_t60_100)
+				_m_prep_speed(80.0, 6)
+				_m_state = 4
+				print("[MEASURE] prep 80-120 5th")
+			elif _m_timer > 30.0:
+				print("[MEASURE] timeout 60-100 at %.1f km/h" % speed_kmh)
+				_m_prep_speed(80.0, 6)
+				_m_state = 4
+		4:
+			# 80-120 in 5th gear (gear index 6 -> "5th")
+			debug_disable_auto_shift = true
+			current_gear = 6
+			debug_throttle_cmd = 1.0
+			debug_brake_cmd = 0.0
+			if speed_kmh >= 120.0:
+				_m_t80_120 = _m_timer
+				print("[MEASURE] 80-120 (5th): %.2f s" % _m_t80_120)
+				_m_prep_speed(50.0, 1)
+				_m_state = 5
+				print("[MEASURE] prep coast 50")
+			elif _m_timer > 40.0:
+				print("[MEASURE] timeout 80-120 at %.1f km/h" % speed_kmh)
+				_m_prep_speed(50.0, 1)
+				_m_state = 5
+		5:
+			# coastdown 50->0 in neutral
+			debug_disable_auto_shift = true
+			current_gear = 1
+			debug_throttle_cmd = 0.0
+			debug_brake_cmd = 0.0
+			if speed_kmh <= 1.0:
+				_m_coast = _m_dist
+				print("[MEASURE] Coast 50->0 (N): %.1f m" % _m_coast)
+				_m_prep_speed(80.0, 1)
+				_m_state = 6
+				print("[MEASURE] prep brake 80")
+			elif _m_timer > 120.0:
+				_m_coast = _m_dist
+				print("[MEASURE] timeout coast at %.1f km/h dist %.1f" % [speed_kmh, _m_dist])
+				_m_prep_speed(80.0, 1)
+				_m_state = 6
+		6:
+			# braking 80->0
+			debug_disable_auto_shift = true
+			current_gear = 1
+			debug_throttle_cmd = 0.0
+			debug_brake_cmd = 1.0
+			if speed_kmh <= 1.0:
+				_m_brake = _m_dist
+				print("[MEASURE] Brake 80->0: %.1f m" % _m_brake)
+				_m_state = 7
+			elif _m_timer > 20.0:
+				_m_brake = _m_dist
+				print("[MEASURE] timeout brake at %.1f km/h dist %.1f" % [speed_kmh, _m_dist])
+				_m_state = 7
+		7:
+			debug_throttle_cmd = 0.0
+			debug_brake_cmd = 0.0
+			print("")
+			print("========== MEASUREMENT RESULTS ==========")
+			print("0-100 km/h:        %s" % ("%.2f s" % _m_t0_100 if _m_t0_100 > 0 else "N/A"))
+			print("0-400 m:           %s" % ("%.2f s" % _m_t400 if _m_t400 > 0 else "N/A"))
+			print("0-1000 m:          %s" % ("%.2f s" % _m_t1000 if _m_t1000 > 0 else "N/A"))
+			print("60-100 km/h (4th): %s" % ("%.2f s" % _m_t60_100 if _m_t60_100 > 0 else "N/A"))
+			print("80-120 km/h (5th): %s" % ("%.2f s" % _m_t80_120 if _m_t80_120 > 0 else "N/A"))
+			print("Coast 50->0 (N):   %s" % ("%.1f m" % _m_coast if _m_coast >= 0 else "N/A"))
+			print("Brake 80->0:       %s" % ("%.1f m" % _m_brake if _m_brake >= 0 else "N/A"))
+			print("=========================================")
+			print("")
+			_m_state = 8
+			debug_measure_mode = false
+			get_tree().quit()
+		8:
+			pass

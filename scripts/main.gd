@@ -1,4 +1,4 @@
-extends Node3D
+﻿extends Node3D
 ## Prototype test stage.
 ## Simple playground for drivability testing (GDD milestone 0 / vertical slice seed).
 
