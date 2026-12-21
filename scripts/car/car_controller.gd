@@ -358,6 +358,18 @@ func _update_drivetrain(_delta: float) -> void:
 		if _shift_timer <= 0.0 and _pending_gear >= 0:
 			current_gear = _pending_gear
 			_pending_gear = -1
+			# Sync RPM to wheel speed for the new gear to avoid false downshift.
+			var ratio := _gear_ratio()
+			if absf(ratio) > 0.01:
+				var avg_w := 0.0
+				var driven := _driven_wheel_indices()
+				if driven.size() > 0:
+					for i in driven:
+						avg_w += wheel_angular_vel[i]
+					avg_w /= float(driven.size())
+				var wheel_rpm := absf(avg_w * ratio) * 60.0 / TAU
+				engine_rpm = clampf(maxf(wheel_rpm, idle_rpm), idle_rpm, max_rpm)
+			return
 		# keep engine rpm from dropping too much during shift
 		engine_rpm = lerpf(engine_rpm, maxf(idle_rpm, engine_rpm * 0.98), 0.1)
 		return
