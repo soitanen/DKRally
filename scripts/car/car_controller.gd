@@ -58,10 +58,11 @@ signal reset_requested
 @export var drag_coefficient: float = 0.468
 @export var frontal_area: float = 1.8
 ## Axle downforce (positive = downforce, negative = lift), Newtons at reference speed.
-## Rear: +52 N at 72 km/h (equivalent to 5.3 kg), scales with v^2.
-@export var rear_downforce_n_at_72kmh: float = 52.0
+## Reference speed for both axles: 144 km/h (40 m/s), scales with v^2.
+## Rear: +52 N at 72 km/h => +208 N at 144 km/h.
+@export var rear_downforce_n_at_144kmh: float = 208.0
 @export var rear_axle_local_z: float = 1.25
-## Front: -152 N at 144 km/h (lift), scales with v^2.
+## Front: -152 N at 144 km/h (lift).
 @export var front_downforce_n_at_144kmh: float = -152.0
 @export var front_axle_local_z: float = -1.25
 
@@ -546,15 +547,16 @@ func _apply_aero() -> void:
 	apply_central_force(drag_dir * drag_mag)
 
 	# Axle aero vertical forces (downforce positive, lift negative), scale with v^2.
-	# Rear: +52 N at 72 km/h (5.3 kgf). Front: -152 N at 144 km/h.
-	var rear_ref_speed := 20.0 # m/s (72 km/h)
-	var rear_downforce_n := rear_downforce_n_at_72kmh * (v_sq / (rear_ref_speed * rear_ref_speed))
+	# Reference: 144 km/h (40 m/s). Rear: +208 N, Front: -152 N.
+	var axle_ref_speed := 40.0 # m/s (144 km/h)
+	var ref_sq := axle_ref_speed * axle_ref_speed
 	var down_dir := -global_transform.basis.y.normalized() # push into road
+
+	var rear_downforce_n := rear_downforce_n_at_144kmh * (v_sq / ref_sq)
 	var rear_axle_world := global_transform * Vector3(0.0, 0.0, rear_axle_local_z)
 	apply_force(down_dir * rear_downforce_n, rear_axle_world - global_position)
 
-	var front_ref_speed := 40.0 # m/s (144 km/h)
-	var front_downforce_n := front_downforce_n_at_144kmh * (v_sq / (front_ref_speed * front_ref_speed))
+	var front_downforce_n := front_downforce_n_at_144kmh * (v_sq / ref_sq)
 	var front_axle_world := global_transform * Vector3(0.0, 0.0, front_axle_local_z)
 	apply_force(down_dir * front_downforce_n, front_axle_world - global_position)
 
