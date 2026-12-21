@@ -11,61 +11,54 @@ class_name RallyCar
 
 signal reset_requested
 
-@export_group("Car")
-@export var car_name: String = "Kern 1600 (VAZ-21083)"
-@export var mass_kg: float = 945.0
-@export var center_of_mass_offset: Vector3 = Vector3(0.0, -0.22, 0.0)
-@export var max_steer_deg: float = 35.0
-@export var steer_speed: float = 4.5
-@export var steer_return_speed: float = 6.0
+## Path to car config JSON (all car-specific properties are loaded from this file).
+@export_file("*.json") var car_config_path: String = "res://cars/vaz_21083.json"
 
-@export_group("Engine")
-@export var max_rpm: float = 6200.0
-@export var idle_rpm: float = 850.0
-@export var peak_torque_nm: float = 106.0
-## Simplified torque curve factors at normalized RPM (0..1)
-@export var torque_curve: PackedFloat32Array = PackedFloat32Array([0.62, 0.80, 0.92, 0.99, 1.0, 0.98, 0.90, 0.74])
+# Car properties (loaded from config file)
+var car_name: String = ""
+var mass_kg: float = 900.0
+var center_of_mass_offset: Vector3 = Vector3.ZERO
+var max_steer_deg: float = 35.0
+var steer_speed: float = 4.5
+var steer_return_speed: float = 6.0
+
+# Engine
+var max_rpm: float = 6000.0
+var idle_rpm: float = 850.0
+## Torque curve points: Array of { "rpm": float, "nm": float }
+var torque_curve_points: Array = []
 ## gear index: 0=R, 1=N, 2..=forward gears
-@export var gear_ratios: PackedFloat32Array = PackedFloat32Array([-3.53, 0.0, 3.636, 1.95, 1.357, 0.941, 0.784])
-@export var final_drive: float = 3.94
-@export var drivetrain_efficiency: float = 0.90
-@export var drive_layout: String = "FWD" # FWD, RWD, AWD
-@export var shift_time_sec: float = 0.35
+var gear_ratios: Array = [-3.5, 0.0, 3.6, 2.0, 1.36, 0.94, 0.78]
+var final_drive: float = 3.9
+var drivetrain_efficiency: float = 0.9
+var drive_layout: String = "FWD"
+var shift_time_sec: float = 0.35
 
-@export_group("Brakes")
-@export var max_brake_torque: float = 850.0
-@export var handbrake_torque: float = 1600.0
-@export var brake_bias_front: float = 0.68
+# Brakes
+var max_brake_torque: float = 1200.0
+var handbrake_torque: float = 1600.0
+var brake_bias_front: float = 0.68
 
-@export_group("Wheels")
-@export var wheel_radius: float = 0.288
-@export var wheel_mass_kg: float = 14.0
-@export var suspension_rest_length: float = 0.38
-@export var suspension_stiffness: float = 32000.0
-@export var suspension_damping: float = 3400.0
-@export var suspension_travel: float = 0.18
-@export var lateral_grip: float = 0.95
-@export var longitudinal_grip: float = 1.0
-@export var rolling_resistance_coefficient: float = 0.015
+# Wheels / suspension / tires
+var wheel_radius: float = 0.288
+var wheel_mass_kg: float = 14.0
+var suspension_rest_length: float = 0.38
+var suspension_stiffness: float = 32000.0
+var suspension_damping: float = 3400.0
+var suspension_travel: float = 0.18
+var lateral_grip: float = 0.95
+var longitudinal_grip: float = 1.0
+var rolling_resistance_coefficient: float = 0.015
+var tire_size: String = "175/70R13"
+var rim_size: String = "5.0x13 ET35 4x98"
 
-@export_group("Tire / Rim")
-## Tire size format: 175/70R13
-@export var tire_size: String = "175/70R13"
-## Rim size format: 5.5x13 ET35 4x98
-@export var rim_size: String = "5.0x13 ET35 4x98"
-
-@export_group("Aero")
-@export var drag_coefficient: float = 0.468
-@export var frontal_area: float = 1.8
-## Axle downforce (positive = downforce, negative = lift), Newtons at reference speed.
-## Reference speed for both axles: 144 km/h (40 m/s), scales with v^2.
-## Rear: +158 N at 144 km/h.
-@export var rear_downforce_n_at_144kmh: float = 158.0
-@export var rear_axle_local_z: float = 1.25
-## Front: -152 N at 144 km/h (lift).
-@export var front_downforce_n_at_144kmh: float = -152.0
-@export var front_axle_local_z: float = -1.25
-
+# Aero
+var drag_coefficient: float = 0.468
+var frontal_area: float = 1.8
+var rear_downforce_n_at_144kmh: float = 158.0
+var rear_axle_local_z: float = 1.25
+var front_downforce_n_at_144kmh: float = -152.0
+var front_axle_local_z: float = -1.25
 # Runtime state
 var throttle_input: float = 0.0
 var brake_input: float = 0.0
@@ -125,6 +118,7 @@ var _body_angular_vel: Vector3 = Vector3.ZERO
 
 func _ready() -> void:
 	add_to_group("player_car")
+	_load_car_config(car_config_path)
 	mass = mass_kg
 	center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
 	center_of_mass = center_of_mass_offset
@@ -133,13 +127,88 @@ func _ready() -> void:
 	linear_damp = 0.0
 	angular_damp = 0.5
 	_setup_wheels_from_specs()
-	for ray: RayCast3D in wheel_nodes:
+	for ray in wheel_nodes:
 		ray.enabled = true
 		ray.target_position = Vector3(0.0, -(suspension_rest_length + suspension_travel + wheel_radius), 0.0)
 		ray.add_exception(self)
 		ray.hit_from_inside = false
 	GameState.start_stage()
 
+
+func _load_car_config(path: String) -> void:
+	if path == "":
+		push_warning("Car config path is empty, using defaults")
+		return
+	if not FileAccess.file_exists(path):
+		push_warning("Car config not found: %s" % path)
+		return
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		push_warning("Cannot open car config: %s" % path)
+		return
+	var parsed = JSON.parse_string(file.get_as_text())
+	if typeof(parsed) != TYPE_DICTIONARY:
+		push_warning("Invalid car config JSON: %s" % path)
+		return
+	var cfg: Dictionary = parsed
+
+	car_name = str(cfg.get("name", car_name))
+	mass_kg = float(cfg.get("mass_kg", mass_kg))
+	var com = cfg.get("center_of_mass", null)
+	if com is Array and com.size() >= 3:
+		center_of_mass_offset = Vector3(float(com[0]), float(com[1]), float(com[2]))
+	max_steer_deg = float(cfg.get("max_steer_deg", max_steer_deg))
+	steer_speed = float(cfg.get("steer_speed", steer_speed))
+	steer_return_speed = float(cfg.get("steer_return_speed", steer_return_speed))
+
+	var engine: Dictionary = cfg.get("engine", {})
+	idle_rpm = float(engine.get("idle_rpm", idle_rpm))
+	max_rpm = float(engine.get("max_rpm", max_rpm))
+	var tc = engine.get("torque_curve", null)
+	if tc is Array:
+		torque_curve_points = []
+		for p in tc:
+			if p is Dictionary and p.has("rpm") and p.has("nm"):
+				torque_curve_points.append({"rpm": float(p["rpm"]), "nm": float(p["nm"])})
+		torque_curve_points.sort_custom(func(a, b): return float(a["rpm"]) < float(b["rpm"]))
+
+	var drv: Dictionary = cfg.get("drivetrain", {})
+	drive_layout = str(drv.get("layout", drive_layout))
+	var ratios = drv.get("gear_ratios", null)
+	if ratios is Array:
+		gear_ratios = []
+		for r in ratios:
+			gear_ratios.append(float(r))
+	final_drive = float(drv.get("final_drive", final_drive))
+	drivetrain_efficiency = float(drv.get("efficiency", drivetrain_efficiency))
+	shift_time_sec = float(drv.get("shift_time_sec", shift_time_sec))
+
+	var brakes: Dictionary = cfg.get("brakes", {})
+	max_brake_torque = float(brakes.get("max_brake_torque", max_brake_torque))
+	handbrake_torque = float(brakes.get("handbrake_torque", handbrake_torque))
+	brake_bias_front = float(brakes.get("brake_bias_front", brake_bias_front))
+
+	var w: Dictionary = cfg.get("wheels", {})
+	tire_size = str(w.get("tire_size", tire_size))
+	rim_size = str(w.get("rim_size", rim_size))
+	wheel_mass_kg = float(w.get("wheel_mass_kg", wheel_mass_kg))
+	suspension_rest_length = float(w.get("suspension_rest_length", suspension_rest_length))
+	suspension_stiffness = float(w.get("suspension_stiffness", suspension_stiffness))
+	suspension_damping = float(w.get("suspension_damping", suspension_damping))
+	suspension_travel = float(w.get("suspension_travel", suspension_travel))
+	lateral_grip = float(w.get("lateral_grip", lateral_grip))
+	longitudinal_grip = float(w.get("longitudinal_grip", longitudinal_grip))
+	rolling_resistance_coefficient = float(w.get("rolling_resistance_coefficient", rolling_resistance_coefficient))
+
+	var aero: Dictionary = cfg.get("aero", {})
+	drag_coefficient = float(aero.get("drag_coefficient", drag_coefficient))
+	frontal_area = float(aero.get("frontal_area", frontal_area))
+	rear_downforce_n_at_144kmh = float(aero.get("rear_downforce_n_at_144kmh", rear_downforce_n_at_144kmh))
+	rear_axle_local_z = float(aero.get("rear_axle_local_z", rear_axle_local_z))
+	front_downforce_n_at_144kmh = float(aero.get("front_downforce_n_at_144kmh", front_downforce_n_at_144kmh))
+	front_axle_local_z = float(aero.get("front_axle_local_z", front_axle_local_z))
+
+	print("Loaded car config: %s (%s)" % [car_name, path])
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event.is_action_pressed("shift_up"):
@@ -319,16 +388,32 @@ func _update_drivetrain(_delta: float) -> void:
 
 
 func _engine_torque() -> float:
-	var rpm_norm := clampf((engine_rpm - idle_rpm) / maxf(max_rpm - idle_rpm, 1.0), 0.0, 1.0)
-	var n := torque_curve.size()
+	var torque_nm := _torque_at_rpm(engine_rpm)
+	return torque_nm * throttle_input
+
+
+func _torque_at_rpm(rpm: float) -> float:
+	# Torque curve is an array of {rpm, nm} points sorted by rpm.
+	var n := torque_curve_points.size()
 	if n == 0:
-		return peak_torque_nm * throttle_input
-	var idx_f := rpm_norm * float(n - 1)
-	var idx := int(floor(idx_f))
-	var idx2 := mini(idx + 1, n - 1)
-	var frac := idx_f - float(idx)
-	var factor: float = lerpf(float(torque_curve[idx]), float(torque_curve[idx2]), frac)
-	return peak_torque_nm * factor * throttle_input
+		return 0.0
+	if n == 1:
+		return float(torque_curve_points[0].get("nm", 0.0))
+
+	if rpm <= float(torque_curve_points[0]["rpm"]):
+		return float(torque_curve_points[0]["nm"])
+	if rpm >= float(torque_curve_points[n - 1]["rpm"]):
+		return float(torque_curve_points[n - 1]["nm"])
+
+	for i in range(n - 1):
+		var p0: Dictionary = torque_curve_points[i]
+		var p1: Dictionary = torque_curve_points[i + 1]
+		var r0 := float(p0["rpm"])
+		var r1 := float(p1["rpm"])
+		if rpm >= r0 and rpm <= r1:
+			var t: float = (rpm - r0) / maxf(r1 - r0, 0.001)
+			return lerpf(float(p0["nm"]), float(p1["nm"]), t)
+	return float(torque_curve_points[n - 1]["nm"])
 
 
 func _driven_wheel_indices() -> Array[int]:
