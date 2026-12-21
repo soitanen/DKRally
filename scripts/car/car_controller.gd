@@ -59,8 +59,8 @@ signal reset_requested
 @export var frontal_area: float = 1.8
 ## Axle downforce (positive = downforce, negative = lift), Newtons at reference speed.
 ## Reference speed for both axles: 144 km/h (40 m/s), scales with v^2.
-## Rear: +52 N at 72 km/h => +208 N at 144 km/h.
-@export var rear_downforce_n_at_144kmh: float = 208.0
+## Rear: +158 N at 144 km/h.
+@export var rear_downforce_n_at_144kmh: float = 158.0
 @export var rear_axle_local_z: float = 1.25
 ## Front: -152 N at 144 km/h (lift).
 @export var front_downforce_n_at_144kmh: float = -152.0
@@ -547,7 +547,7 @@ func _apply_aero() -> void:
 	apply_central_force(drag_dir * drag_mag)
 
 	# Axle aero vertical forces (downforce positive, lift negative), scale with v^2.
-	# Reference: 144 km/h (40 m/s). Rear: +208 N, Front: -152 N.
+	# Reference: 144 km/h (40 m/s). Rear: +158 N, Front: -152 N.
 	var axle_ref_speed := 40.0 # m/s (144 km/h)
 	var ref_sq := axle_ref_speed * axle_ref_speed
 	var down_dir := -global_transform.basis.y.normalized() # push into road
