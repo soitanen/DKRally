@@ -32,7 +32,7 @@ var gear_ratios: Array = [-3.5, 0.0, 3.6, 2.0, 1.36, 0.94, 0.78]
 var final_drive: float = 3.9
 var drivetrain_efficiency: float = 0.9
 var drive_layout: String = "FWD"
-var shift_time_sec: float = 0.35
+var shift_time_sec: float = 0.6
 
 # Brakes
 var max_brake_torque: float = 1200.0

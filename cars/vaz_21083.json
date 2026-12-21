@@ -1,4 +1,4 @@
-﻿{
+{
   "name": "Kern 1600 (VAZ-21083)",
   "mass_kg": 945.0,
   "center_of_mass": [0.0, -0.22, 0.0],
@@ -26,7 +26,7 @@
     "gear_ratios": [-3.53, 0.0, 3.636, 1.95, 1.357, 0.941, 0.784],
     "final_drive": 3.94,
     "efficiency": 0.90,
-    "shift_time_sec": 0.35
+    "shift_time_sec": 0.6
   },
 
   "brakes": {
