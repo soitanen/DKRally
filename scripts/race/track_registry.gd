@@ -46,6 +46,12 @@ static func random_track() -> Dictionary:
 static func _display_name(id: String) -> String:
 	match id:
 		"test_ground":
-			return "Тестовый участок"
+			return "Тестовый полигон"
+		"nevskoe_koltso":
+			return "Невское кольцо (1993, реконструкция)"
+		"neva_ring":
+			return "Невское кольцо (NR2003)"
+		"nurburgring_nordschleife":
+			return "Нюрбургринг Нордшляйфе (NR2003)"
 		_:
 			return id.capitalize()

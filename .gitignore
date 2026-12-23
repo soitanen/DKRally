@@ -9,3 +9,10 @@ export_presets.cfg
 # OS
 Thumbs.db
 .DS_Store
+
+# Исходные пакеты NR2003 и референсные картинки (локальные данные, не в репозитории)
+neva_ring/
+nurburg/
+2.gif
+nevaring_600.jpg
+Невское-кольцо.jpg
