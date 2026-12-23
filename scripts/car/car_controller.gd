@@ -12,7 +12,10 @@ class_name RallyCar
 signal reset_requested
 
 ## Path to car config JSON (all car-specific properties are loaded from this file).
-@export_file("*.json") var car_config_path: String = "res://cars/vaz_21083.json"
+## For new car layout prefer car_dir (res://cars/<name>); car.json is loaded from it.
+@export_file("*.json") var car_config_path: String = ""
+## Car folder (res://cars/<car_id>). If set, loads car.json and model.tscn from it.
+@export_dir var car_dir: String = "res://cars/vaz_21083"
 
 # Car properties (loaded from config file)
 var car_name: String = ""
@@ -118,7 +121,9 @@ var _body_angular_vel: Vector3 = Vector3.ZERO
 
 func _ready() -> void:
 	add_to_group("player_car")
-	_load_car_config(car_config_path)
+	var cfg_path := _resolve_car_config_path()
+	_load_car_config(cfg_path)
+	_apply_car_model()
 	mass = mass_kg
 	center_of_mass_mode = RigidBody3D.CENTER_OF_MASS_MODE_CUSTOM
 	center_of_mass = center_of_mass_offset
@@ -132,7 +137,41 @@ func _ready() -> void:
 		ray.target_position = Vector3(0.0, -(suspension_rest_length + suspension_travel + wheel_radius), 0.0)
 		ray.add_exception(self)
 		ray.hit_from_inside = false
-	GameState.start_stage()
+	# Stage timing is started by the track/game scene.
+
+
+func _resolve_car_config_path() -> String:
+	if car_dir != "":
+		var p := car_dir.rstrip("/") + "/car.json"
+		if FileAccess.file_exists(p):
+			return p
+	if car_config_path != "":
+		return car_config_path
+	return ""
+
+
+func _apply_car_model() -> void:
+	# If a per-car model scene exists, instance it and replace built-in body meshes.
+	if car_dir == "":
+		return
+	var model_path := car_dir.rstrip("/") + "/model.tscn"
+	if not ResourceLoader.exists(model_path):
+		return
+	var packed := load(model_path) as PackedScene
+	if packed == null:
+		return
+	var model := packed.instantiate()
+	if model == null:
+		return
+	model.name = "CarModel"
+	# Remove built-in placeholder meshes if present.
+	var old_body := get_node_or_null("BodyMesh")
+	if old_body:
+		old_body.free()
+	var old_cabin := get_node_or_null("CabinMesh")
+	if old_cabin:
+		old_cabin.free()
+	add_child(model)
 
 
 func _load_car_config(path: String) -> void:

@@ -45,7 +45,7 @@ func _build_ui() -> void:
 	_root.add_child(_time_label)
 
 	var hint := Label.new()
-	hint.text = "WASD/Стрелки — управление | Space — ручник | E/Q — передачи | R — сброс | C — камера | Esc — пауза"
+	hint.text = "WASD/Стрелки — управление | Space — ручник | E/Q — передачи | R — сброс | C — камера | Esc — меню"
 	hint.anchor_left = 0.0
 	hint.anchor_top = 1.0
 	hint.anchor_right = 1.0

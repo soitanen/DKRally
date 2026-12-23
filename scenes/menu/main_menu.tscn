@@ -1,0 +1,205 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://scripts/menu/main_menu.gd" id="1_menu"]
+
+[sub_resource type="StyleBoxFlat" id="StyleBoxFlat_panel"]
+bg_color = Color(0.08, 0.09, 0.11, 0.88)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.35, 0.38, 0.42, 0.8)
+corner_radius_top_left = 6
+corner_radius_top_right = 6
+corner_radius_bottom_right = 6
+corner_radius_bottom_left = 6
+content_margin_left = 12.0
+content_margin_top = 12.0
+content_margin_right = 12.0
+content_margin_bottom = 12.0
+
+[node name="MainMenu" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_menu")
+
+[node name="Background" type="ColorRect" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+color = Color(0.06, 0.07, 0.09, 1)
+
+[node name="Layout" type="HBoxContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_constants/separation = 0
+
+[node name="LeftPanel" type="PanelContainer" parent="Layout"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_stretch_ratio = 1.0
+theme_override_styles/panel = SubResource("StyleBoxFlat_panel")
+
+[node name="LeftMargin" type="MarginContainer" parent="Layout/LeftPanel"]
+layout_mode = 2
+theme_override_constants/margin_left = 24
+theme_override_constants/margin_top = 28
+theme_override_constants/margin_right = 24
+theme_override_constants/margin_bottom = 24
+
+[node name="LeftVBox" type="VBoxContainer" parent="Layout/LeftPanel/LeftMargin"]
+layout_mode = 2
+theme_override_constants/separation = 14
+
+[node name="Title" type="Label" parent="Layout/LeftPanel/LeftMargin/LeftVBox"]
+layout_mode = 2
+theme_override_font_sizes/font_size = 42
+text = "DK RALLY"
+
+[node name="Subtitle" type="Label" parent="Layout/LeftPanel/LeftMargin/LeftVBox"]
+layout_mode = 2
+modulate = Color(0.75, 0.78, 0.82, 1)
+theme_override_font_sizes/font_size = 16
+text = "Главное меню"
+
+[node name="Spacer" type="Control" parent="Layout/LeftPanel/LeftMargin/LeftVBox"]
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+
+[node name="MenuList" type="VBoxContainer" parent="Layout/LeftPanel/LeftMargin/LeftVBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="Spacer2" type="Control" parent="Layout/LeftPanel/LeftMargin/LeftVBox"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="SubMenuPanel" type="PanelContainer" parent="Layout/LeftPanel/LeftMargin/LeftVBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleBoxFlat_panel")
+
+[node name="SubVBox" type="VBoxContainer" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="SubMenuTitle" type="Label" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 20
+text = "Выбор"
+
+[node name="ModeHint" type="Label" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox"]
+unique_name_in_owner = true
+layout_mode = 2
+modulate = Color(0.8, 0.82, 0.86, 1)
+autowrap_mode = 3
+theme_override_font_sizes/font_size = 13
+text = ""
+
+[node name="Lists" type="HBoxContainer" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_constants/separation = 10
+
+[node name="CarBox" type="VBoxContainer" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Lists"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 4
+
+[node name="CarLabel" type="Label" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Lists/CarBox"]
+layout_mode = 2
+text = "Машина"
+
+[node name="CarList" type="ItemList" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Lists/CarBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 160)
+layout_mode = 2
+size_flags_vertical = 3
+allow_reselect = true
+
+[node name="TrackBox" type="VBoxContainer" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Lists"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 4
+
+[node name="TrackLabel" type="Label" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Lists/TrackBox"]
+layout_mode = 2
+text = "Трасса"
+
+[node name="TrackList" type="ItemList" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Lists/TrackBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 160)
+layout_mode = 2
+size_flags_vertical = 3
+allow_reselect = true
+
+[node name="Buttons" type="HBoxContainer" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="StartButton" type="Button" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Старт"
+
+[node name="BackButton" type="Button" parent="Layout/LeftPanel/LeftMargin/LeftVBox/SubMenuPanel/SubVBox/Buttons"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Назад"
+
+[node name="RightPanel" type="Control" parent="Layout"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_stretch_ratio = 2.0
+
+[node name="SubViewportContainer" type="SubViewportContainer" parent="Layout/RightPanel"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+stretch = true
+
+[node name="PreviewViewport" type="SubViewport" parent="Layout/RightPanel/SubViewportContainer"]
+unique_name_in_owner = true
+handle_input_locally = false
+size = Vector2i(1066, 900)
+render_target_update_mode = 4
+
+[node name="PreviewRoot" type="Node3D" parent="Layout/RightPanel/SubViewportContainer/PreviewViewport"]
+unique_name_in_owner = true
+
+[node name="PreviewHint" type="Label" parent="Layout/RightPanel"]
+layout_mode = 1
+anchors_preset = 3
+anchor_left = 1.0
+anchor_top = 1.0
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_left = -420.0
+offset_top = -40.0
+offset_right = -16.0
+offset_bottom = -12.0
+grow_horizontal = 0
+grow_vertical = 0
+modulate = Color(1, 1, 1, 0.7)
+theme_override_font_sizes/font_size = 14
+text = "Превью: случайная машина на случайной трассе"
+horizontal_alignment = 2

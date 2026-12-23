@@ -1,0 +1,64 @@
+﻿{
+  "name": "ВАЗ 21083-37 (1.5 16V)",
+  "mass_kg": 890.0,
+  "center_of_mass": [0.0, -0.22, 0.0],
+  "max_steer_deg": 35.0,
+  "steer_speed": 4.5,
+  "steer_return_speed": 6.0,
+
+  "engine": {
+    "idle_rpm": 850.0,
+    "max_rpm": 6350.0,
+    "torque_curve": [
+      { "rpm": 850,  "nm": 75.0 },
+      { "rpm": 1200, "nm": 98.0 },
+      { "rpm": 1800, "nm": 115.0 },
+      { "rpm": 2500, "nm": 126.0 },
+      { "rpm": 3000, "nm": 130.0 },
+      { "rpm": 3500, "nm": 130.0 },
+      { "rpm": 4000, "nm": 130.0 },
+      { "rpm": 4500, "nm": 130.0 },
+      { "rpm": 5000, "nm": 130.0 },
+      { "rpm": 5600, "nm": 124.5 },
+      { "rpm": 6000, "nm": 114.0 },
+      { "rpm": 6200, "nm": 100.0 },
+      { "rpm": 6350, "nm": 20.0 }
+    ]
+  },
+
+  "drivetrain": {
+    "layout": "FWD",
+    "gear_ratios": [-3.53, 0.0, 2.90, 2.05, 1.55, 1.31, 1.13],
+    "final_drive": 4.33,
+    "efficiency": 0.90,
+    "shift_time_sec": 0.4
+  },
+
+  "brakes": {
+    "max_brake_torque": 850.0,
+    "handbrake_torque": 1600.0,
+    "brake_bias_front": 0.68
+  },
+
+  "wheels": {
+    "tire_size": "185/65R14",
+    "rim_size": "5.5x14 ET35 4x98",
+    "wheel_mass_kg": 14.0,
+    "suspension_rest_length": 0.38,
+    "suspension_stiffness": 32000.0,
+    "suspension_damping": 3400.0,
+    "suspension_travel": 0.18,
+    "lateral_grip": 0.95,
+    "longitudinal_grip": 1.0,
+    "rolling_resistance_coefficient": 0.015
+  },
+
+  "aero": {
+    "drag_coefficient": 0.468,
+    "frontal_area": 1.8,
+    "rear_downforce_n_at_144kmh": 158.0,
+    "rear_axle_local_z": 1.25,
+    "front_downforce_n_at_144kmh": -152.0,
+    "front_axle_local_z": -1.25
+  }
+}

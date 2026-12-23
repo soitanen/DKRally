@@ -9,6 +9,7 @@
 config_version=5
 
 "ï»¿config_version"=5
+"ГЇВ»Вїconfig_version"=5
 
 [animation]
 
@@ -16,9 +17,9 @@ compatibility/default_parent_skeleton_in_mesh_instance_3d=true
 
 [application]
 
-config/name="Гравий — прототип"
-config/description="Раллийный симулятор «Гравий» — техпрототип управляемости"
-run/main_scene="res://scenes/main.tscn"
+config/name="Р“СЂР°РІРёР№ вЂ” РїСЂРѕС‚РѕС‚РёРї"
+config/description="Р Р°Р»Р»РёР№РЅС‹Р№ СЃРёРјСѓР»СЏС‚РѕСЂ В«Р“СЂР°РІРёР№В» вЂ” С‚РµС…РїСЂРѕС‚РѕС‚РёРї СѓРїСЂР°РІР»СЏРµРјРѕСЃС‚Рё"
+run/main_scene="res://scenes/menu/main_menu.tscn"
 config/features=PackedStringArray("4.8", "Forward Plus")
 
 [autoload]
