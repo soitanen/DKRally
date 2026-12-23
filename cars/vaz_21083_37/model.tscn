@@ -1,29 +1,8 @@
-[gd_scene load_steps=5 format=3]
+[gd_scene load_steps=2 format=3]
 
-[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_body"]
-albedo_color = Color(0.82, 0.23, 0.12, 1)
-metallic = 0.15
-roughness = 0.55
-
-[sub_resource type="BoxMesh" id="BoxMesh_body"]
-material = SubResource("StandardMaterial3D_body")
-size = Vector3(1.7, 0.55, 4.1)
-
-[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_cabin"]
-albedo_color = Color(0.12, 0.13, 0.16, 1)
-metallic = 0.1
-roughness = 0.35
-
-[sub_resource type="BoxMesh" id="BoxMesh_cabin"]
-material = SubResource("StandardMaterial3D_cabin")
-size = Vector3(1.25, 0.5, 1.5)
+[ext_resource type="Script" path="res://scripts/car/suspension_visual.gd" id="1_susp"]
 
 [node name="CarModel" type="Node3D"]
 
-[node name="BodyMesh" type="MeshInstance3D" parent="."]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.35, 0)
-mesh = SubResource("BoxMesh_body")
-
-[node name="CabinMesh" type="MeshInstance3D" parent="."]
-transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.82, -0.15)
-mesh = SubResource("BoxMesh_cabin")
+[node name="SuspensionVisual" type="Node3D" parent="."]
+script = ExtResource("1_susp")

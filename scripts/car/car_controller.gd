@@ -42,6 +42,10 @@ var max_brake_torque: float = 1200.0
 var handbrake_torque: float = 1600.0
 var brake_bias_front: float = 0.68
 
+# Suspension axle models (configured from car.json → suspension)
+var suspension_front: SuspensionAxle
+var suspension_rear: SuspensionAxle
+
 # Wheels / suspension / tires
 var wheel_radius: float = 0.288
 var wheel_mass_kg: float = 14.0
@@ -89,6 +93,15 @@ var wheel_long_grip_state: Array[float] = [0.0, 0.0, 0.0, 0.0] # relaxed mu_x
 var wheel_lat_grip_state: Array[float] = [0.0, 0.0, 0.0, 0.0]  # relaxed mu_y
 var wheel_has_own_spin: Array[bool] = [false, false, false, false]
 var last_wheel_hit_pos: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO]
+
+# Per-step suspension samples (filled before tire forces, so axle coupling sees both wheels)
+var _wheel_compression: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _wheel_compression_vel: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _wheel_distance: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _wheel_hit_point: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO]
+var _wheel_hit_normal: Array[Vector3] = [Vector3.UP, Vector3.UP, Vector3.UP, Vector3.UP]
+var _wheel_contact_vel: Array[Vector3] = [Vector3.ZERO, Vector3.ZERO, Vector3.ZERO, Vector3.ZERO]
+var _axle_extra: Array[float] = [0.0, 0.0, 0.0, 0.0]
 
 var speed_mps: float = 0.0
 var grounded: bool = false
@@ -247,7 +260,34 @@ func _load_car_config(path: String) -> void:
 	front_downforce_n_at_144kmh = float(aero.get("front_downforce_n_at_144kmh", front_downforce_n_at_144kmh))
 	front_axle_local_z = float(aero.get("front_axle_local_z", front_axle_local_z))
 
+	_setup_suspension_axles(cfg.get("suspension", {}))
 	print("Loaded car config: %s (%s)" % [car_name, path])
+	print("Suspension: front=%s rear=%s" % [suspension_front.type, suspension_rear.type])
+
+
+func _setup_suspension_axles(cfg: Dictionary) -> void:
+	var front_cfg: Dictionary = cfg.get("front", {})
+	var rear_cfg: Dictionary = cfg.get("rear", {})
+	suspension_front = _make_suspension_axle(front_cfg, [0, 1])
+	suspension_rear = _make_suspension_axle(rear_cfg, [2, 3])
+
+
+func _make_suspension_axle(cfg: Dictionary, indices: Array[int]) -> SuspensionAxle:
+	var axle: SuspensionAxle
+	match str(cfg.get("type", "independent")):
+		"torsion_beam":
+			axle = SuspensionTorsionBeam.new()
+		"macpherson":
+			axle = SuspensionMacPherson.new()
+		_:
+			axle = SuspensionAxle.new()
+	axle.indices = indices
+	axle.configure(cfg)
+	return axle
+
+
+func _track_width() -> float:
+	return absf(wheel_nodes[1].position.x - wheel_nodes[0].position.x)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event.is_action_pressed("shift_up"):
@@ -490,22 +530,66 @@ func _apply_wheel_forces(delta: float) -> void:
 	dbg_long_force_total = 0.0
 	dbg_lat_force_total = 0.0
 	dbg_rr_force_total = 0.0
+	# Сначала сэмплируем все 4 рейкаста: модели осей должны видеть оба колеса.
+	_sample_suspension()
+	_compute_axle_coupling()
 	for i in wheel_nodes.size():
 		_apply_single_wheel(i, delta)
+
+
+func _sample_suspension() -> void:
+	for i in wheel_nodes.size():
+		var ray := wheel_nodes[i]
+		ray.force_raycast_update()
+		wheel_contact[i] = ray.is_colliding()
+		_wheel_compression[i] = 0.0
+		_wheel_compression_vel[i] = 0.0
+		_wheel_distance[i] = suspension_rest_length
+		if not wheel_contact[i]:
+			_wheel_hit_point[i] = ray.global_position - Vector3(0.0, suspension_rest_length, 0.0)
+			_wheel_hit_normal[i] = Vector3.UP
+			_wheel_contact_vel[i] = _point_velocity(_wheel_hit_point[i])
+			continue
+		var hp := ray.get_collision_point()
+		var hn := ray.get_collision_normal()
+		_wheel_hit_point[i] = hp
+		_wheel_hit_normal[i] = hn
+		last_wheel_hit_pos[i] = hp
+		var distance := ray.global_position.distance_to(hp) - wheel_radius
+		_wheel_distance[i] = distance
+		_wheel_compression[i] = clampf(suspension_rest_length - distance, 0.0, suspension_travel)
+		var cv := _point_velocity(hp)
+		_wheel_contact_vel[i] = cv
+		_wheel_compression_vel[i] = -hn.dot(cv)
+	# Подруливание (toe change) от хода задних продольных рычагов.
+	if suspension_rear:
+		for i in [2, 3]:
+			wheel_nodes[i].rotation.y = suspension_rear.toe_angle(i, _wheel_compression)
+
+
+func _compute_axle_coupling() -> void:
+	_axle_extra = [0.0, 0.0, 0.0, 0.0]
+	var t := _track_width()
+	var axles: Array[SuspensionAxle] = [suspension_front, suspension_rear]
+	for axle: SuspensionAxle in axles:
+		if axle == null:
+			continue
+		var extra := axle.coupling_force(_wheel_compression, _wheel_compression_vel, t)
+		for i in 4:
+			_axle_extra[i] += extra[i]
 
 
 func _apply_single_wheel(index: int, delta: float) -> void:
 	var ray := wheel_nodes[index]
 	var is_front := index < 2
-	ray.force_raycast_update()
-	wheel_contact[index] = false
+	var axle: SuspensionAxle = suspension_front if is_front else suspension_rear
 	wheel_normal_force[index] = 0.0
 
 	var drive_torque := _drive_torque_for_wheel(index)
 	var brake_torque := _brake_torque_for_wheel(index, is_front)
 	var inertia := _wheel_inertia()
 
-	if not ray.is_colliding():
+	if not wheel_contact[index]:
 		# In air: no tire force, wheel coasts down (small drag), suspension unloaded.
 		wheel_has_own_spin[index] = true
 		var air_drag_torque := 5.0
@@ -517,23 +601,22 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 		return
 
 	grounded = true
-	wheel_contact[index] = true
-	var hit_point := ray.get_collision_point()
-	var hit_normal := ray.get_collision_normal()
-	last_wheel_hit_pos[index] = hit_point
+	var hit_point := _wheel_hit_point[index]
+	var hit_normal := _wheel_hit_normal[index]
+	var compression := _wheel_compression[index]
+	var compression_vel := _wheel_compression_vel[index]
+	var contact_vel := _wheel_contact_vel[index]
+	var distance := _wheel_distance[index]
 
-	var ray_origin := ray.global_position
-	var distance := ray_origin.distance_to(hit_point) - wheel_radius
-	var compression := clampf(suspension_rest_length - distance, 0.0, suspension_travel)
-
-	# Suspension spring + damper (along contact normal).
-	var contact_vel := _point_velocity(hit_point)
-	var vel_along_normal := hit_normal.dot(contact_vel)
+	# Пружина + демпфер + связь колёс оси (торсионная балка и т.п.).
 	var spring_force := suspension_stiffness * compression
-	var damper_force := suspension_damping * (-vel_along_normal)
-	var suspension_force := maxf(spring_force + damper_force, 0.0)
+	var damper_force := suspension_damping * compression_vel
+	var suspension_force := maxf(spring_force + damper_force + _axle_extra[index], 0.0)
 	wheel_normal_force[index] = suspension_force
-	apply_force(hit_normal * suspension_force, hit_point - _body_pos)
+	var force_point := hit_point
+	if axle:
+		force_point += axle.force_offset(index, _wheel_compression, _body_basis)
+	apply_force(hit_normal * suspension_force, force_point - _body_pos)
 
 	# Tire directions in ground plane.
 	var wheel_basis := ray.global_transform.basis
@@ -561,6 +644,10 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 	var lat_step: float = clampf(absf(v_slip_lat) / 0.35, 0.0, 1.0)
 	wheel_lat_grip_state[index] = lerpf(wheel_lat_grip_state[index], target_lat_grip, lat_step)
 	var lat_force: float = wheel_lat_grip_state[index] * suspension_force
+	# Camber thrust от кинематики подвески (развал от крена/хода).
+	if axle:
+		var camber := axle.camber_angle(index, _wheel_compression, _track_width())
+		lat_force += axle.camber_thrust_coeff() * camber * suspension_force
 
 	# Longitudinal force: deliver drive torque when rolling, use slip curve when spinning/braking.
 	var max_grip_force: float = longitudinal_grip * suspension_force

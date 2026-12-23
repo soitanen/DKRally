@@ -40,6 +40,20 @@
     "brake_bias_front": 0.68
   },
 
+  "suspension": {
+    "front": { "type": "macpherson" },
+    "rear": {
+      "type": "torsion_beam",
+      "torsion_stiffness": 18000.0,
+      "torsion_damping": 900.0,
+      "trailing_arm_length": 0.55,
+      "track_width": 1.56,
+      "camber_gain": 0.35,
+      "camber_thrust_coeff": 0.12,
+      "bump_steer": 0.03
+    }
+  },
+
   "wheels": {
     "tire_size": "185/65R14",
     "rim_size": "5.5x14 ET35 4x98",
