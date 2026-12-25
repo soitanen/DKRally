@@ -25,6 +25,27 @@ var max_steer_deg: float = 35.0
 var steer_speed: float = 4.5
 var steer_return_speed: float = 6.0
 
+# Steering (Vehicle Fundamentals: Ackermann, Steering by turn radius, Steering assist)
+var min_turn_radius: float = 5.2      # м, половина turning circle
+var turn_center_z: float = 1.25       # линия центра поворота (задняя ось)
+var _steer_fl: float = 0.0            # физические углы передних колёс (рад)
+var _steer_fr: float = 0.0
+var curvature: float = 0.0
+
+# Assists / driver intent (Vehicle Fundamentals: Drift assist, Counter-steer detection)
+var drift_intent: float = 0.0
+var drift_control: float = 0.0
+var counter_steer: float = 0.0
+var _slide_angle: float = 0.0
+var _rear_slide_angle: float = 0.0
+var _slide_rate: float = 0.0
+var _prev_slide_angle: float = 0.0
+var _handbrake_held: float = 0.0
+var _handbrake_speed: float = 0.0
+var _effective_handbrake: float = 0.0
+var _spin_brake: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _wheel_load_est: Array[float] = [0.0, 0.0, 0.0, 0.0]
+
 # Engine
 var max_rpm: float = 6000.0
 var idle_rpm: float = 850.0
@@ -37,10 +58,42 @@ var drivetrain_efficiency: float = 0.9
 var drive_layout: String = "FWD"
 var shift_time_sec: float = 0.6
 
-# Brakes
+# Differentials / driveline (Vehicle Fundamentals, chapters "Differential" & "Differential types")
+var drive_share_front: float = 1.0   # normalized share of drive torque per axle
+var drive_share_rear: float = 0.0
+var limited_slip_front: float = 0.0  # 0 = open, 1 = can move all of one side's torque
+var limited_slip_rear: float = 0.0
+var engine_inertia: float = 0.2      # kg·m² at the crankshaft (flywheel + gearbox)
+var _drive_torques: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _wheel_turning_speed: Array[float] = [0.0, 0.0, 0.0, 0.0]  # what the driveline sees
+var _wheel_forward_speed: Array[float] = [0.0, 0.0, 0.0, 0.0]
+
+# Brakes (Vehicle Fundamentals: Brakes and handbrake, Anti-lock brakes)
 var max_brake_torque: float = 1200.0
 var handbrake_torque: float = 1600.0
 var brake_bias_front: float = 0.68
+var brake_share_front: float = 0.68
+var brake_share_rear: float = 0.32
+var handbrake_share_front: float = 0.0
+var handbrake_share_rear: float = 1.0
+var anti_lock_config: float = 1.0  # 0..1 из car.json; итоговая сила = config × Settings.assist_abs
+var _cornering_grip_prev: Array[float] = [0.0, 0.0, 0.0, 0.0]
+var _is_anti_locked: Array[bool] = [false, false, false, false]
+var _drive_overload: Array[float] = [0.0, 0.0, 0.0, 0.0]
+
+# Tires (Vehicle Fundamentals: Tire grip curves, Tire force, Combined slip)
+var tire_curve_long: TireCurve
+var tire_curve_lat: TireCurve
+var longitudinal_relaxation_length: float = 0.01  # m
+var lateral_relaxation_length: float = 0.007      # m
+var surface_grip: float = 1.0                    # множитель покрытия (пока глобальный)
+const HOLD_SPEED := 0.4                          # m/s, статическое удержание
+const MIN_CORNERING_BRAKE_SHARE := 0.2
+# Модель шины в Vehicle Fundamentals работает на 50 Гц. Наш физический тик
+# 1000 Гц: « slip одного шага момента» был бы в 20 раз меньше. Приводим slip
+# и предел момента к номинальному шагу шины, силы при этом прикладываются
+# каждый физический тик с реальным delta.
+const TIRE_DT := 0.02
 
 # Suspension axle models (configured from car.json → suspension)
 var suspension_front: SuspensionAxle
@@ -239,6 +292,9 @@ func _load_car_config(path: String) -> void:
 	max_brake_torque = float(brakes.get("max_brake_torque", max_brake_torque))
 	handbrake_torque = float(brakes.get("handbrake_torque", handbrake_torque))
 	brake_bias_front = float(brakes.get("brake_bias_front", brake_bias_front))
+	_setup_brakes(brakes)
+	_setup_tires(cfg.get("tires", {}))
+	_setup_steering(cfg.get("steering", {}))
 
 	var w: Dictionary = cfg.get("wheels", {})
 	tire_size = str(w.get("tire_size", tire_size))
@@ -261,8 +317,63 @@ func _load_car_config(path: String) -> void:
 	front_axle_local_z = float(aero.get("front_axle_local_z", front_axle_local_z))
 
 	_setup_suspension_axles(cfg.get("suspension", {}))
+	_setup_differentials(cfg.get("differentials", {}))
 	print("Loaded car config: %s (%s)" % [car_name, path])
 	print("Suspension: front=%s rear=%s" % [suspension_front.type, suspension_rear.type])
+	print("Differentials: shares=%.2f/%.2f LSD=%.2f/%.2f" % [
+		drive_share_front, drive_share_rear, limited_slip_front, limited_slip_rear])
+
+
+func _setup_differentials(cfg: Dictionary) -> void:
+	# Defaults come from the layout; the config may override shares/LSD/inertia.
+	match drive_layout:
+		"RWD":
+			drive_share_front = 0.0
+			drive_share_rear = 1.0
+		"AWD":
+			drive_share_front = 0.5
+			drive_share_rear = 0.5
+		_:
+			drive_share_front = 1.0
+			drive_share_rear = 0.0
+	drive_share_front = maxf(0.0, float(cfg.get("drive_share_front", drive_share_front)))
+	drive_share_rear = maxf(0.0, float(cfg.get("drive_share_rear", drive_share_rear)))
+	limited_slip_front = clampf(float(cfg.get("limited_slip_front", 0.0)), 0.0, 1.0)
+	limited_slip_rear = clampf(float(cfg.get("limited_slip_rear", 0.0)), 0.0, 1.0)
+	engine_inertia = maxf(0.0, float(cfg.get("engine_inertia", engine_inertia)))
+
+
+func _setup_brakes(cfg: Dictionary) -> void:
+	# brakeShare на ось; по умолчанию сохраняем прежний баланс brake_bias_front.
+	brake_share_front = maxf(0.0, float(cfg.get("brake_share_front", brake_bias_front)))
+	brake_share_rear = maxf(0.0, float(cfg.get("brake_share_rear", 1.0 - brake_bias_front)))
+	handbrake_share_front = maxf(0.0, float(cfg.get("handbrake_share_front", 0.0)))
+	handbrake_share_rear = maxf(0.0, float(cfg.get("handbrake_share_rear", 1.0)))
+	var strength := clampf(float(cfg.get("anti_lock", 1.0)), 0.0, 1.0)
+	anti_lock_config = strength
+
+
+func _setup_steering(cfg: Dictionary) -> void:
+	min_turn_radius = maxf(0.5, float(cfg.get("min_turn_radius", min_turn_radius)))
+	turn_center_z = float(cfg.get("turn_center_z", wheel_nodes[2].position.z if wheel_nodes.size() > 2 else 1.25))
+
+
+func _setup_tires(cfg: Dictionary) -> void:
+	tire_curve_long = TireCurve.new()
+	tire_curve_lat = TireCurve.new()
+	var long_cfg: Dictionary = cfg.get("longitudinal", {})
+	var lat_cfg: Dictionary = cfg.get("lateral", {})
+	if long_cfg.get("keys") is Array:
+		tire_curve_long.configure(long_cfg["keys"])
+	else:
+		tire_curve_long.default_longitudinal()
+	if lat_cfg.get("keys") is Array:
+		tire_curve_lat.configure(lat_cfg["keys"])
+	else:
+		tire_curve_lat.default_lateral()
+	longitudinal_relaxation_length = maxf(0.0001, float(cfg.get("longitudinal_relaxation_length", 0.01)))
+	lateral_relaxation_length = maxf(0.0001, float(cfg.get("lateral_relaxation_length", 0.007)))
+	surface_grip = maxf(0.01, float(cfg.get("surface_grip", 1.0)))
 
 
 func _setup_suspension_axles(cfg: Dictionary) -> void:
@@ -301,6 +412,7 @@ func _unhandled_input(event: InputEvent) -> void:
 func _physics_process(delta: float) -> void:
 	_capture_body_snapshot()
 	_read_inputs(delta)
+	_update_drift_states(delta)
 	_update_steering(delta)
 	_update_drivetrain(delta)
 	_apply_wheel_forces(delta)
@@ -315,8 +427,8 @@ func _physics_process(delta: float) -> void:
 		_debug_timer = 0.0
 		var yaw_rate := angular_velocity.y
 		var local_vel := global_transform.basis.inverse() * linear_velocity
-		print("[DBG] t=%.1f gear=%s rpm=%.0f spd=%.1f thr=%.2f yaw=%.3f lat=%.2f drvF=%.0f longF=%.0f rr=%.0f g=%s" % [
-			GameState.stage_time_sec, get_gear_label(), engine_rpm, get_gearbox_speed_kmh(), throttle_input, yaw_rate, local_vel.x, dbg_drive_force_total, dbg_long_force_total, dbg_rr_force_total, str(grounded)
+		print("[DBG] t=%.1f gear=%s rpm=%.0f spd=%.1f gbx=%.1f thr=%.2f yaw=%.3f lat=%.2f drvF=%.0f longF=%.0f rr=%.0f g=%s" % [
+			GameState.stage_time_sec, get_gear_label(), engine_rpm, get_speed_kmh(), get_gearbox_speed_kmh(), throttle_input, yaw_rate, local_vel.x, dbg_drive_force_total, dbg_long_force_total, dbg_rr_force_total, str(grounded)
 		])
 
 
@@ -387,6 +499,10 @@ func _read_inputs(delta: float) -> void:
 
 	throttle_input = throttle_input_raw
 	brake_input = brake_input_raw
+	if Settings.assist_pedal_ramps:
+		# Pedal ramps: клавиша не сразу даёт полный газ/тормоз.
+		throttle_input = move_toward(throttle_input, throttle_input_raw, 3.0 * delta)
+		brake_input = move_toward(brake_input, brake_input_raw, 4.0 * delta)
 	if debug_auto_drive:
 		throttle_input_raw = 1.0
 		throttle_input = 1.0
@@ -414,12 +530,78 @@ func _read_inputs(delta: float) -> void:
 
 
 func _update_steering(delta: float) -> void:
-	var target := deg_to_rad(max_steer_deg) * -steer_input
-	var speed := steer_speed if absf(target) > absf(steer_angle_rad) else steer_return_speed
-	steer_angle_rad = move_toward(steer_angle_rad, target, speed * delta)
-	# Steering is applied to front raycasts (wheel meshes are children).
-	wheel_nodes[0].rotation.y = steer_angle_rad
-	wheel_nodes[1].rotation.y = steer_angle_rad
+	# Steer input = кривизна поворота (Steering by turn radius), а не угол колеса.
+	curvature = steer_input / maxf(min_turn_radius, 0.5)
+	var assist := Settings.assist_strength("steering")
+	if assist > 0.0 and counter_steer < 0.5:
+		# Steering assist: предел по сцеплению, a = v²/R ≤ μ·g.
+		var mu := tire_curve_lat.peak_value() * lateral_grip * surface_grip
+		var max_curv := mu * 9.81 / maxf(speed_mps * speed_mps, 1.0)
+		curvature = lerpf(curvature, clampf(curvature, -max_curv, max_curv), assist)
+	# Ackermann: внутреннее колесо поворачивает сильнее внешнего.
+	var radius := 1.0 / maxf(absf(curvature), 0.00001)
+	var d := absf(wheel_nodes[0].position.z - turn_center_z)
+	var b := _track_width()
+	var max_angle := deg_to_rad(max_steer_deg)
+	var inner := minf(atan2(d, maxf(radius - b * 0.5, 0.1)), max_angle)
+	var outer := minf(atan2(d, radius + b * 0.5), max_angle)
+	if curvature >= 0.0: # правый поворот: внутреннее = FR
+		_steer_fl = -outer
+		_steer_fr = -inner
+	else:
+		_steer_fl = outer
+		_steer_fr = inner
+	# Сглаживание физического угла (как steer_speed/steer_return_speed).
+	var target := (_steer_fl + _steer_fr) * 0.5
+	var rate := steer_speed if absf(target) > absf(steer_angle_rad) else steer_return_speed
+	steer_angle_rad = move_toward(steer_angle_rad, target, rate * delta)
+	var scale := 0.0
+	if absf(target) > 0.00001:
+		scale = steer_angle_rad / target
+	wheel_nodes[0].rotation.y = _steer_fl * scale
+	wheel_nodes[1].rotation.y = _steer_fr * scale
+
+
+func _update_drift_states(delta: float) -> void:
+	# Состояния водителя (Drift assist, Drift angle, Counter-steer detection).
+	var local_vel := _body_basis.inverse() * _body_linear_vel
+	var local_ang := _body_basis.inverse() * _body_angular_vel
+	var rear_pos := Vector3(0.0, 0.0, turn_center_z)
+	var rear_vel := local_vel + local_ang.cross(rear_pos - center_of_mass)
+	_slide_angle = rad_to_deg(atan2(absf(local_vel.x), maxf(absf(local_vel.z), 0.001)))
+	_rear_slide_angle = rad_to_deg(atan2(absf(rear_vel.x), maxf(absf(rear_vel.z), 0.001)))
+	_slide_rate = (_slide_angle - _prev_slide_angle) / maxf(delta, 0.00001)
+	_prev_slide_angle = _slide_angle
+	var peak_angle := tire_curve_lat.peak_time() * 90.0
+	var drift_strength := Settings.assist_strength("drift")
+	# Drift intent: растёт от ручника, держится пока скользит, падает иначе.
+	var request := handbrake_input * drift_strength
+	if request > 0.0:
+		drift_intent = move_toward(drift_intent, 1.0, 3.3 * request * delta)
+	elif not (local_vel.length_squared() > 1.0 and _rear_slide_angle >= peak_angle):
+		drift_intent = move_toward(drift_intent, 0.0, 1.0 * delta)
+	# Counter-steer share (упрощённо, без памяти): руль в сторону скольжения зада.
+	var towards := steer_input * (1.0 if rear_vel.x >= 0.0 else -1.0) * (1.0 if rear_vel.z >= 0.0 else -1.0)
+	# Считаем контрруление только при реальном скольжении зада (от пика угла увода),
+	# иначе обычный поворот на полном блоке отключал бы рулевой ассист.
+	counter_steer = 0.0
+	if _rear_slide_angle > peak_angle and towards > 0.0:
+		counter_steer = clampf(towards, 0.0, 1.0) * clampf((_rear_slide_angle - peak_angle) / 5.0, 0.0, 1.0)
+	# Handbrake limit: на скорости ручник отпускается у угла ~30°, чтобы не закрутить.
+	_effective_handbrake = handbrake_input
+	if handbrake_input > 0.0:
+		if _handbrake_held == 0.0:
+			_handbrake_speed = Vector2(local_vel.x, local_vel.z).length()
+		_handbrake_held += delta
+		if drift_strength > 0.0:
+			var k := clampf((_handbrake_speed - 50.0 / 3.6) / (30.0 / 3.6), 0.0, 1.0)
+			k *= 1.0 - clampf((_handbrake_held - 0.8) / 0.7, 0.0, 1.0)
+			k *= drift_strength
+			var slide_ahead := _slide_angle + 0.2 * maxf(_slide_rate, 0.0)
+			var share := 1.0 - clampf((slide_ahead - 20.0) / 10.0, 0.0, 1.0)
+			_effective_handbrake = handbrake_input * lerpf(1.0, share, k)
+	else:
+		_handbrake_held = 0.0
 
 
 func _gear_ratio() -> float:
@@ -461,26 +643,39 @@ func _update_drivetrain(_delta: float) -> void:
 		clutch = clutch_input_raw
 
 	var ratio := _gear_ratio()
-	var driven_wheels := _driven_wheel_indices()
-	var avg_wheel_omega := 0.0
-	if driven_wheels.size() > 0:
-		for i in driven_wheels:
-			avg_wheel_omega += wheel_angular_vel[i]
-		avg_wheel_omega /= float(driven_wheels.size())
-
-	# Engine RPM follows wheel speed through gear when engaged, otherwise free-revs.
-	var wheel_rpm_at_engine := absf(avg_wheel_omega * ratio) * 60.0 / TAU
+	# Двигатель вращается со средней «трансмиссионной» скоростью ведущих колёс:
+	# катящиеся дают скорость дороги, буксующие — своё вращение (док: turningAngularVelocity).
+	var turning := _driven_turning_speed()
+	var wheel_rpm_at_engine := absf(turning * ratio) * 60.0 / TAU
 	var target_rpm := idle_rpm + throttle_input * (max_rpm - idle_rpm)
 	if absf(ratio) > 0.01 and clutch > 0.5:
-		target_rpm = clampf(maxf(wheel_rpm_at_engine, idle_rpm), idle_rpm, max_rpm)
+		# При троганье закрытое сцепление проскальзывает до оборотов пика момента,
+		# чтобы не dragged down to idle (глава Clutch).
+		var launch := _launch_rpm() if throttle_input > 0.0 else idle_rpm
+		target_rpm = clampf(maxf(wheel_rpm_at_engine, launch), idle_rpm, max_rpm + 200.0)
 	else:
 		target_rpm = clampf(idle_rpm + throttle_input * (max_rpm - idle_rpm), idle_rpm, max_rpm + 500.0)
 	engine_rpm = lerpf(engine_rpm, target_rpm, 0.2)
 
 
+func _launch_rpm() -> float:
+	# Обороты максимального момента по кривой (пик ключа).
+	var best := idle_rpm
+	var best_nm := -1.0
+	for p in torque_curve_points:
+		var nm := float(p["nm"])
+		if nm > best_nm:
+			best_nm = nm
+			best = float(p["rpm"])
+	return best
+
+
 func _engine_torque() -> float:
 	var torque_nm := _torque_at_rpm(engine_rpm)
-	return torque_nm * throttle_input
+	# Отсечка (rev limiter): момент гаснет у max_rpm, поэтому свободное колесо
+	# за открытым дифференциалом не раскручивается бесконечно.
+	var limiter := clampf((max_rpm - engine_rpm) / 200.0, 0.0, 1.0)
+	return torque_nm * throttle_input * limiter
 
 
 func _torque_at_rpm(rpm: float) -> float:
@@ -508,15 +703,20 @@ func _torque_at_rpm(rpm: float) -> float:
 
 
 func _driven_wheel_indices() -> Array[int]:
-	match drive_layout:
-		"FWD":
-			return [0, 1]
-		"RWD":
-			return [2, 3]
-		"AWD":
-			return [0, 1, 2, 3]
-		_:
-			return [0, 1]
+	# Which wheels receive drive torque, from the axles' drive shares.
+	var out: Array[int] = []
+	if drive_share_front > 0.0:
+		out.append(0)
+		out.append(1)
+	if drive_share_rear > 0.0:
+		out.append(2)
+		out.append(3)
+	if out.is_empty():
+		match drive_layout:
+			"RWD": return [2, 3]
+			"AWD": return [0, 1, 2, 3]
+			_: return [0, 1]
+	return out
 
 
 func _wheel_inertia() -> float:
@@ -533,8 +733,110 @@ func _apply_wheel_forces(delta: float) -> void:
 	# Сначала сэмплируем все 4 рейкаста: модели осей должны видеть оба колеса.
 	_sample_suspension()
 	_compute_axle_coupling()
+	_compute_drive_torques()
 	for i in wheel_nodes.size():
 		_apply_single_wheel(i, delta)
+	_remember_wheel_speeds()
+
+
+# ---------------------------------------------------------------------------
+# Дифференциалы (Vehicle Fundamentals: Differential, Differential types)
+# ---------------------------------------------------------------------------
+func _drive_share_total() -> float:
+	return maxf(drive_share_front + drive_share_rear, 0.0001)
+
+
+func _axle_share(index: int) -> float:
+	return drive_share_front if index < 2 else drive_share_rear
+
+
+func _compute_drive_torques() -> void:
+	# 1) Момент на выходе КПП, приведённый к колёсам.
+	var total_torque := _engine_torque() * _gear_ratio() * drivetrain_efficiency
+	if clutch < 0.5 or absf(_gear_ratio()) < 0.001:
+		total_torque = 0.0
+	_drive_torques = [0.0, 0.0, 0.0, 0.0]
+	_spin_brake = [0.0, 0.0, 0.0, 0.0]
+	var total_share := _drive_share_total()
+	var traction := Settings.assist_strength("traction") * (1.0 - drift_intent)
+	var peak_mu := tire_curve_long.peak_value() * longitudinal_grip * surface_grip
+	# 2) Разведение по осям: T_axle = T_drive * s_axle / sum(s).
+	for axle in [[0, 1, drive_share_front, limited_slip_front], [2, 3, drive_share_rear, limited_slip_rear]]:
+		var share: float = axle[2]
+		if share <= 0.0:
+			continue
+		var l: int = axle[0]
+		var r: int = axle[1]
+		var axle_torque := total_torque * share / total_share
+		# Traction control (Vehicle Fundamentals): предел тяги по пику сцепления,
+		# срез при пробуксовке/перегрузке круга, traction brake на слабом колесе.
+		if traction > 0.0:
+			var peak_torque := wheel_radius * peak_mu * (_wheel_load_est[l] + _wheel_load_est[r])
+			var capped := clampf(axle_torque, -peak_torque, peak_torque)
+			axle_torque = lerpf(axle_torque, capped, traction)
+			var overload := maxf(_drive_overload[l], _drive_overload[r])
+			var spinning := wheel_has_own_spin[l] or wheel_has_own_spin[r]
+			var cut := clampf(1.1 / maxf(overload, 1.1), 0.0, 1.0)
+			if spinning:
+				cut = minf(cut, 0.8)
+			axle_torque = lerpf(axle_torque, axle_torque * cut, traction)
+			for wi in [l, r]:
+				if wheel_has_own_spin[wi]:
+					_spin_brake[wi] = traction * peak_mu * _wheel_load_est[wi] * wheel_radius * 0.5
+		# 3) Открытый дифференциал: поровну, независимо от скоростей колёс.
+		var tl := 0.5 * axle_torque
+		var tr := 0.5 * axle_torque
+		# 4) Limited-slip: clutches move torque only while a wheel spins.
+		var lsd: float = axle[3]
+		if lsd > 0.0 and (wheel_has_own_spin[l] or wheel_has_own_spin[r]):
+			var direction := 1.0 if axle_torque >= 0.0 else -1.0
+			var dw := (_wheel_turning_speed[l] - _wheel_turning_speed[r]) * direction
+			var transfer := lsd * absf(axle_torque) * 0.5 * clampf(dw / 2.0, -1.0, 1.0)
+			tl -= transfer * direction
+			tr += transfer * direction
+		_drive_torques[l] = tl
+		_drive_torques[r] = tr
+
+
+func _driveline_inertia_at_wheel() -> float:
+	# Инерция двигателя/КПП, видимая на колесе, растёт как квадрат передаточного.
+	var ratio := _gear_ratio()
+	return engine_inertia * ratio * ratio * drivetrain_efficiency
+
+
+func _wheel_spin_inertia(index: int) -> float:
+	# Колесо со «своим» вращением тянет за собой трансмиссию. За открытым
+	# дифференциалом двигатель вращается со СРЕДНЕЙ скоростью колёс, поэтому
+	# при буксовании одного колеса оно чувствует 1/4 инерции оси, обоих — 1/2.
+	var inertia := _wheel_inertia()
+	if _axle_share(index) <= 0.0 or not wheel_has_own_spin[index]:
+		return inertia
+	var l := 0 if index < 2 else 2
+	var r := l + 1
+	var both := wheel_has_own_spin[l] and wheel_has_own_spin[r]
+	var axle_inertia := _driveline_inertia_at_wheel() * _axle_share(index) / _drive_share_total()
+	return inertia + axle_inertia * (0.5 if both else 0.25)
+
+
+func _remember_wheel_speeds() -> void:
+	# Скорость, которую «видит» трансмиссия: дорожная для катящегося колеса,
+	# собственное вращение для буксующего/в воздухе. Используется на следующем
+	# шаге для rpm, дифференциала и спидометра (выход КПП).
+	for i in 4:
+		if wheel_has_own_spin[i] or not wheel_contact[i]:
+			_wheel_turning_speed[i] = wheel_angular_vel[i]
+		else:
+			_wheel_turning_speed[i] = _wheel_forward_speed[i] / maxf(wheel_radius, 0.001)
+
+
+func _driven_turning_speed() -> float:
+	var driven := _driven_wheel_indices()
+	if driven.is_empty():
+		return 0.0
+	var sum := 0.0
+	for i in driven:
+		sum += _wheel_turning_speed[i]
+	return sum / float(driven.size())
 
 
 func _sample_suspension() -> void:
@@ -545,6 +847,7 @@ func _sample_suspension() -> void:
 		_wheel_compression[i] = 0.0
 		_wheel_compression_vel[i] = 0.0
 		_wheel_distance[i] = suspension_rest_length
+		_wheel_load_est[i] = 0.0
 		if not wheel_contact[i]:
 			_wheel_hit_point[i] = ray.global_position - Vector3(0.0, suspension_rest_length, 0.0)
 			_wheel_hit_normal[i] = Vector3.UP
@@ -561,10 +864,33 @@ func _sample_suspension() -> void:
 		var cv := _point_velocity(hp)
 		_wheel_contact_vel[i] = cv
 		_wheel_compression_vel[i] = -hn.dot(cv)
-	# Подруливание (toe change) от хода задних продольных рычагов.
+	# Оценка нагрузки на колесо для assists (contacts идут до расчёта тяги).
+	for i in wheel_nodes.size():
+		if wheel_contact[i]:
+			_wheel_load_est[i] = maxf(0.0, suspension_stiffness * _wheel_compression[i]
+				+ suspension_damping * _wheel_compression_vel[i] + _axle_extra[i])
+	# Балка — ЕДИНАЯ ось: оба задних колеса имеют общую ориентацию, заданную
+	# положением балки (линией между ступицами), а не нормалью под каждым колесом.
+	# Поэтому при заезде одной стороной на рампу колеса НЕ выравниваются каждое
+	# под свою поверхность: балка наклоняется, и оба колеса меняют развал
+	# относительно своих плоскостей опоры одинаково (плюс малое закручивание).
 	if suspension_rear:
+		var hub_l := _wheel_hit_point[2] + _wheel_hit_normal[2] * wheel_radius
+		var hub_r := _wheel_hit_point[3] + _wheel_hit_normal[3] * wheel_radius
+		var beam_dir := (hub_r - hub_l).normalized()
+		var beam_up := (_body_basis.y - beam_dir * _body_basis.y.dot(beam_dir)).normalized()
+		if beam_up.length_squared() < 0.0001:
+			beam_up = _body_basis.y
+		var fwd := (-_body_basis.z - beam_up * (-_body_basis.z).dot(beam_up)).normalized()
+		var right := fwd.cross(beam_up).normalized()
+		var desired := Basis(right, beam_up, -fwd)
+		var local_basis := _body_basis.inverse() * desired
 		for i in [2, 3]:
-			wheel_nodes[i].rotation.y = suspension_rear.toe_angle(i, _wheel_compression)
+			var toe := suspension_rear.toe_angle(i, _wheel_compression)
+			# Малое изменение развала от закручивания балки (общее для обоих колёс).
+			var twist_camber := suspension_rear.camber_angle(i, _wheel_compression, _track_width())
+			var b := local_basis * Basis(Vector3.UP, toe) * Basis(Vector3(0.0, 0.0, -1.0), twist_camber)
+			wheel_nodes[i].rotation = b.get_euler()
 
 
 func _compute_axle_coupling() -> void:
@@ -586,13 +912,18 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 	wheel_normal_force[index] = 0.0
 
 	var drive_torque := _drive_torque_for_wheel(index)
-	var brake_torque := _brake_torque_for_wheel(index, is_front)
-	var inertia := _wheel_inertia()
+	var foot_brake := _foot_brake_torque_for_wheel(index, is_front)
+	var handbrake := _handbrake_torque_for_wheel(index, is_front)
+	var brake_torque := maxf(foot_brake, handbrake) # ABS уточнит после расчёта нагрузки
+	var inertia := _wheel_spin_inertia(index)
 
 	if not wheel_contact[index]:
-		# In air: no tire force, wheel coasts down (small drag), suspension unloaded.
+		# В воздухе колесо вращается «само»: момент двигателя раскручивает его
+		# против инерции колеса + трансмиссии, пока не сработает отсечка.
 		wheel_has_own_spin[index] = true
+		_wheel_forward_speed[index] = 0.0
 		var air_drag_torque := 5.0
+		wheel_angular_vel[index] += (drive_torque / maxf(inertia, 0.001)) * delta
 		wheel_angular_vel[index] = move_toward(wheel_angular_vel[index], 0.0, (air_drag_torque / maxf(inertia, 0.001)) * delta)
 		wheel_angular_vel[index] = move_toward(wheel_angular_vel[index], 0.0, (brake_torque / maxf(inertia, 0.001)) * delta)
 		wheel_long_grip_state[index] = 0.0
@@ -613,10 +944,25 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 	var damper_force := suspension_damping * compression_vel
 	var suspension_force := maxf(spring_force + damper_force + _axle_extra[index], 0.0)
 	wheel_normal_force[index] = suspension_force
-	var force_point := hit_point
-	if axle:
-		force_point += axle.force_offset(index, _wheel_compression, _body_basis)
-	apply_force(hit_normal * suspension_force, force_point - _body_pos)
+	apply_force(hit_normal * suspension_force, hit_point - _body_pos)
+
+	# ABS: не больше пикового момента шины; задние оставляют grip на поворот.
+	var peak_long := tire_curve_long.peak_value() * longitudinal_grip * surface_grip
+	var peak_lat := tire_curve_lat.peak_value() * lateral_grip * surface_grip
+	var peak_torque := peak_long * suspension_force * wheel_radius
+	_is_anti_locked[index] = false
+	var abs_strength := _anti_lock_strength()
+	if abs_strength > 0.0 and foot_brake > 0.0:
+		var share := 1.0
+		if not is_front:
+			var lambda := clampf(absf(_cornering_grip_prev[index]) / maxf(peak_lat, 0.001), 0.0, 1.0)
+			var cornering_share := maxf(sqrt(maxf(1.0 - lambda * lambda, 0.0)), MIN_CORNERING_BRAKE_SHARE)
+			share = lerpf(1.0, cornering_share, abs_strength)
+		var limit := peak_torque * share
+		var limited := lerpf(foot_brake, minf(foot_brake, limit), abs_strength)
+		_is_anti_locked[index] = limited <= limit and limited > 0.0 and limited >= handbrake
+		foot_brake = limited
+	brake_torque = maxf(foot_brake, handbrake) # ручник вне ABS
 
 	# Tire directions in ground plane.
 	var wheel_basis := ray.global_transform.basis
@@ -629,63 +975,96 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 
 	var v_forward := forward.dot(contact_vel)
 	var v_right := right.dot(contact_vel)
+	_wheel_forward_speed[index] = v_forward
 	var v_slip_long := wheel_angular_vel[index] * wheel_radius - v_forward
 	var v_slip_lat := v_right
 	var speed_ref := maxf(absf(v_forward), 0.5)
 
-	# --- Tire slip / grip (simplified, Vehicle Fundamentals-inspired) ---
-	var slip_ratio: float = clampf(v_slip_long / speed_ref, -1.5, 1.5)
+	# --- Tire grip curves (Vehicle Fundamentals: Tire grip curves, Combined slip, Tire force) ---
 	var slip_angle: float = atan2(v_slip_lat, maxf(absf(v_forward), 0.8))
-
-	# Lateral grip from slip angle (with low-speed fade).
-	var target_lat_grip: float = -lateral_grip * _slip_curve(slip_angle * 4.5)
-	var low_speed_fade: float = clampf(absf(v_forward) / 1.5, 0.0, 1.0)
-	target_lat_grip *= low_speed_fade
-	var lat_step: float = clampf(absf(v_slip_lat) / 0.35, 0.0, 1.0)
-	wheel_lat_grip_state[index] = lerpf(wheel_lat_grip_state[index], target_lat_grip, lat_step)
-	var lat_force: float = wheel_lat_grip_state[index] * suspension_force
-	# Camber thrust от кинематики подвески (развал от крена/хода).
-	if axle:
-		var camber := axle.camber_angle(index, _wheel_compression, _track_width())
-		lat_force += axle.camber_thrust_coeff() * camber * suspension_force
-
-	# Longitudinal force: deliver drive torque when rolling, use slip curve when spinning/braking.
-	var max_grip_force: float = longitudinal_grip * suspension_force
-	var long_force: float = 0.0
-	var desired_drive_force: float = drive_torque / maxf(wheel_radius, 0.001)
-
-	if brake_torque > 0.01 and absf(throttle_input) < 0.05:
-		# Braking: oppose motion.
-		var brake_dir: float = -signf(v_forward) if absf(v_forward) > 0.5 else -signf(wheel_angular_vel[index])
-		var brake_force: float = brake_dir * minf(brake_torque / maxf(wheel_radius, 0.001), max_grip_force)
-		var brake_step: float = clampf(absf(v_forward) / 0.5, 0.0, 1.0)
-		wheel_long_grip_state[index] = lerpf(wheel_long_grip_state[index], brake_force / maxf(suspension_force, 0.001), maxf(brake_step, 0.15))
-		long_force = clampf(wheel_long_grip_state[index] * suspension_force, -max_grip_force, max_grip_force)
-	elif wheel_has_own_spin[index] and absf(slip_ratio) > 0.12:
-		# Spinning wheel: slip-curve limited force.
-		var target_long_grip: float = longitudinal_grip * _slip_curve(slip_ratio * 6.0)
-		var long_step: float = clampf(absf(v_slip_long) / 0.5, 0.0, 1.0)
-		wheel_long_grip_state[index] = lerpf(wheel_long_grip_state[index], target_long_grip, long_step)
-		long_force = clampf(wheel_long_grip_state[index] * suspension_force, -max_grip_force, max_grip_force)
+	var kp := maxf(tire_curve_long.peak_time(), 0.01)   # пик по slip ratio (0.15)
+	var ap := maxf(tan(tire_curve_lat.peak_time() * PI * 0.5), tan(deg_to_rad(0.5))) # tan пика угла увода
+	var is_braking := brake_torque > 0.01 # педаль или ручник (статическое удержание)
+	var brake_active := is_braking or handbrake > 0.01
+	var is_holding := is_braking and absf(v_forward) < HOLD_SPEED
+	var is_locked := brake_active and absf(wheel_angular_vel[index]) < 0.0001 and not _is_anti_locked[index]
+	var is_sliding := wheel_has_own_spin[index] or is_locked
+	# Для катящегося колеса ω = скорость дороги + момент ОДНОГО шага. Приводим
+	# этот «шаговый» slip к номинальному шагу шины TIRE_DT, но только когда
+	# тормоз НЕ активен: при торможении шаг тормоза уже номинальный (см. ниже).
+	var roll_scale := 1.0
+	if not is_sliding and not brake_active:
+		roll_scale = TIRE_DT / maxf(delta, 0.00001)
+	var v_slip_long_tire := v_slip_long * roll_scale
+	var slip_ratio: float = clampf(v_slip_long_tire / speed_ref, -1.5, 1.5)
+	var mu_x_target := 0.0
+	var mu_y_target := 0.0
+	if is_sliding:
+		# Combined slip: заблокированное/буксующее колесо скользит по линии
+		# движения и теряет поперечное сцепление (ручник, пробуксовка, донат).
+		var kappa := clampf(v_slip_long / maxf(absf(v_forward), 0.5), -3.0, 3.0)
+		var tan_alpha := tan(minf(absf(slip_angle), 1.5)) * (1.0 if slip_angle >= 0.0 else -1.0)
+		var slip_len := sqrt(kappa * kappa + tan_alpha * tan_alpha)
+		if slip_len > 0.0001:
+			var rho := sqrt((kappa / kp) * (kappa / kp) + (tan_alpha / ap) * (tan_alpha / ap))
+			mu_x_target = tire_curve_long.evaluate(clampf(rho * kp, 0.0, 1.0)) * (kappa / slip_len) * longitudinal_grip * surface_grip
+			mu_y_target = tire_curve_lat.evaluate(clampf(atan(rho * ap) / (PI * 0.5), 0.0, 1.0)) * (tan_alpha / slip_len) * lateral_grip * surface_grip
 	else:
-		# Rolling: pass drive torque through to road, limited by grip.
-		long_force = clampf(desired_drive_force, -max_grip_force, max_grip_force)
-		wheel_long_grip_state[index] = long_force / maxf(suspension_force, 0.001)
-
-	# Simple friction circle clamp.
-	var combined: Vector2 = Vector2(long_force, lat_force)
-	var limit_force: float = max_grip_force * 1.05
-	if combined.length() > limit_force:
-		combined = combined.normalized() * limit_force
-		long_force = combined.x
-		lat_force = combined.y
-	# Rolling resistance as a body force (not wheel torque), faded in at low speed.
-	var rr_speed_fade := clampf(absf(v_forward) / 0.3, 0.0, 1.0)
-	var rolling_resistance := -rolling_resistance_coefficient * suspension_force * signf(v_forward) * rr_speed_fade
+		# Катящееся колесо: slip не дальше пика кривой (иначе при малой скорости
+		# slip одного шага момента выглядит как полная пробуксовка).
+		var kappa_roll := clampf(absf(slip_ratio), 0.0, kp)
+		mu_x_target = tire_curve_long.evaluate(kappa_roll) * (1.0 if slip_ratio >= 0.0 else -1.0) * longitudinal_grip * surface_grip
+		var angle_norm := clampf(absf(slip_angle) / (PI * 0.5), 0.0, 1.0)
+		mu_y_target = -tire_curve_lat.evaluate(angle_norm) * (1.0 if slip_angle >= 0.0 else -1.0) * lateral_grip * surface_grip
+	if is_holding:
+		# Статическое трение: заторможенное колесо ниже 0.4 м/с держит машину.
+		mu_x_target = -signf(v_forward) * peak_long
+	# Релаксация по ДИСТАНЦИИ проскальзывания: μ -> μ_target на |v_slip|·dt/λ.
+	var step_x := clampf(absf(v_slip_long) * delta / longitudinal_relaxation_length, 0.0, 1.0)
+	var step_y := clampf(absf(v_slip_lat) * delta / lateral_relaxation_length, 0.0, 1.0)
+	wheel_long_grip_state[index] = lerpf(wheel_long_grip_state[index], mu_x_target, step_x)
+	wheel_lat_grip_state[index] = lerpf(wheel_lat_grip_state[index], mu_y_target, step_y)
+	var mu_x := wheel_long_grip_state[index]
+	var mu_y := wheel_lat_grip_state[index]
+	# Предел момента: шина не передаст больше, чем колесо получило за этот шаг
+	# (момент привода одного шага или тормозной момент).
+	if not is_holding:
+		var spin_inertia := _wheel_spin_inertia(index)
+		# Предел момента считается с РЕАЛЬНЫМ шагом: для катящегося колеса
+		# I·|ω−v/r|/dt равно моменту привода/тормоза этого шага.
+		var wheel_torque := maxf(spin_inertia * absf(wheel_angular_vel[index] - v_forward / maxf(wheel_radius, 0.001)) / maxf(delta, 0.00001), brake_torque)
+		var max_mu := wheel_torque / (maxf(wheel_radius, 0.001) * maxf(suspension_force, 0.001))
+		mu_x = clampf(mu_x, -max_mu, max_mu)
+	# Friction circle: катящееся колесо делит бюджет сцепления между тягой и поворотом.
+	_cornering_grip_prev[index] = mu_y # ABS прочитает на следующем шаге
+	_drive_overload[index] = 0.0
+	if not is_sliding:
+		var cx := mu_x / maxf(peak_long, 0.001)
+		var cy := mu_y / maxf(peak_lat, 0.001)
+		var c := sqrt(cx * cx + cy * cy)
+		_drive_overload[index] = c # пригодится traction assist
+		if c > 1.0:
+			mu_x /= c
+			mu_y /= c
+	var long_force := mu_x * suspension_force
+	var lat_force := mu_y * suspension_force
+	# Camber thrust из реальной геометрии (развал относительно плоскости контакта).
+	if axle and axle.camber_thrust_coeff() > 0.0:
+		var camber := clampf(wheel_basis.y.dot(right), -1.0, 1.0)
+		lat_force += axle.camber_thrust_coeff() * camber * suspension_force
+	var desired_drive_force := drive_torque / maxf(wheel_radius, 0.001)
+	# Rolling resistance: сила на кузов, затухает до 0.1 м/с (без дрожи на стоянке).
+	var rolling_resistance := -rolling_resistance_coefficient * suspension_force * clampf(v_forward / 0.1, -1.0, 1.0)
 
 	# Apply tire forces at contact point.
 	var force := forward * (long_force + rolling_resistance) + right * lat_force
 	apply_force(force, hit_point - _body_pos)
+	# Геометрия рычагов (anti-squat / anti-lift): зависит от продольной силы,
+	# поэтому не сдвигает статическую развесовку.
+	if axle:
+		var geo_force := axle.anti_geometry_force(long_force)
+		if absf(geo_force) > 0.01:
+			apply_force(hit_normal * geo_force, hit_point - _body_pos)
 
 	# Debug
 	dbg_long_force_total += long_force
@@ -696,15 +1075,21 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 	# --- Wheel spin / rotation update ---
 	var tire_long_force_for_wheel := long_force # reaction through radius
 	var spinning := wheel_has_own_spin[index]
-	var over_torque := absf(drive_torque) > (1.25 * longitudinal_grip * suspension_force * wheel_radius)
+	var over_torque := absf(drive_torque) > (1.25 * peak_long * suspension_force * wheel_radius)
 	if spinning:
 		# Own spin: integrate against inertia.
 		var spin := wheel_angular_vel[index]
 		spin += ((drive_torque - tire_long_force_for_wheel * wheel_radius) / maxf(inertia, 0.001)) * delta
-		# Relax back toward road speed when not overloaded.
-		if not over_torque and absf(v_forward) > 0.5:
+		# Relax back toward road speed when not overloaded; traction brake
+		# (ассист) притормаживает буксующее колесо, чтобы дифференциал отдал
+		# момент колесу со сцеплением.
+		if absf(v_forward) > 0.5:
 			var road_omega := v_forward / maxf(wheel_radius, 0.001)
-			spin = move_toward(spin, road_omega, 30.0 * delta)
+			var rate := 30.0 * delta
+			if _spin_brake[index] > 0.0:
+				rate += (_spin_brake[index] / maxf(inertia, 0.001)) * delta
+			if not over_torque or _spin_brake[index] > 0.0:
+				spin = move_toward(spin, road_omega, rate)
 		wheel_angular_vel[index] = spin
 		if not over_torque and absf(wheel_angular_vel[index] * wheel_radius - v_forward) < maxf(0.2 * absf(v_forward), 1.0):
 			spinning = false
@@ -715,8 +1100,12 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 			spinning = true
 			wheel_angular_vel[index] += (drive_torque / maxf(inertia, 0.001)) * delta
 
-	# Brake comes last: can stop wheel but not reverse it.
-	wheel_angular_vel[index] = move_toward(wheel_angular_vel[index], 0.0, (brake_torque / maxf(inertia, 0.001)) * delta)
+	# Brake comes last: can stop wheel but not reverse it. Для катящегося колеса
+	# шаг тормоза берём номинальным TIRE_DT (модель шины 50 Гц), иначе на
+	# 1000 Гц одноstep-тормоз не успевает заблокировать колесо и ABS/ручник
+	# не работают. Для колеса со «своим» вращением шаг остаётся реальным.
+	var brake_dt := delta if (spinning or wheel_has_own_spin[index]) else TIRE_DT
+	wheel_angular_vel[index] = move_toward(wheel_angular_vel[index], 0.0, (brake_torque / maxf(inertia, 0.001)) * brake_dt)
 	wheel_has_own_spin[index] = spinning or absf(v_forward) < 0.2
 
 	# Update visual
@@ -724,27 +1113,25 @@ func _apply_single_wheel(index: int, delta: float) -> void:
 
 
 func _drive_torque_for_wheel(index: int) -> float:
-	var ratio := _gear_ratio()
-	if absf(ratio) < 0.001 or clutch < 0.5:
+	# Момент уже распределён по осям и дифференциалам в _compute_drive_torques().
+	if index < 0 or index >= _drive_torques.size():
 		return 0.0
-	var driven := _driven_wheel_indices()
-	if not (index in driven):
-		return 0.0
-	return _engine_torque() * ratio * drivetrain_efficiency / float(maxi(driven.size(), 1))
+	return _drive_torques[index]
 
 
-func _brake_torque_for_wheel(index: int, is_front: bool) -> float:
-	var brake_front := max_brake_torque * brake_bias_front
-	var brake_rear := max_brake_torque * (1.0 - brake_bias_front)
-	var brake_torque := brake_front * brake_input if is_front else brake_rear * brake_input
-	if not is_front and handbrake_input > 0.05:
-		brake_torque = maxf(brake_torque, handbrake_torque * handbrake_input)
-	return brake_torque
+func _foot_brake_torque_for_wheel(_index: int, is_front: bool) -> float:
+	# T_brake = T_max · pedal · brakeShare (ручник считается отдельно).
+	var share := brake_share_front if is_front else brake_share_rear
+	return max_brake_torque * brake_input * share
 
 
-func _slip_curve(x: float) -> float:
-	# Smooth S-curve with saturation, cheap Magic-Formula-like shape for prototype.
-	return tanh(x * 0.9) * 1.05 - 0.08 * x * exp(-absf(x))
+func _handbrake_torque_for_wheel(_index: int, is_front: bool) -> float:
+	var share := handbrake_share_front if is_front else handbrake_share_rear
+	return handbrake_torque * _effective_handbrake * share
+
+
+func _anti_lock_strength() -> float:
+	return anti_lock_config * Settings.assist_strength("brakes")
 
 
 func _point_velocity(world_point: Vector3) -> Vector3:
@@ -836,19 +1223,16 @@ func get_gear_label() -> String:
 
 
 func get_speed_kmh() -> float:
-	return speed_mps * 3.6
+	# Скорость КУЗОВА в плоскости дороги (без вертикальной составляющей:
+	# падение/прыжок не должен раскручивать спидометр).
+	var v := linear_velocity
+	return Vector2(v.x, v.z).length() * 3.6
 
 
 func get_gearbox_speed_kmh() -> float:
-	# Speed from drivetrain/wheel rotation (gearbox output side): reflects wheel spin in air.
-	var wheels := _driven_wheel_indices()
-	if wheels.is_empty():
-		wheels = [0, 1, 2, 3]
-	var avg_omega := 0.0
-	for i in wheels:
-		avg_omega += absf(wheel_angular_vel[i])
-	avg_omega /= float(wheels.size())
-	return avg_omega * wheel_radius * 3.6
+	# Выход КПП = средняя «трансмиссионная» скорость ведущих колёс
+	# (водило дифференциала). Спидометр показывает именно её.
+	return absf(_driven_turning_speed()) * wheel_radius * 3.6
 
 
 func get_rpm() -> float:
@@ -866,6 +1250,8 @@ func reset_to_transform(t: Transform3D) -> void:
 	engine_rpm = idle_rpm
 	for i in wheel_angular_vel.size():
 		wheel_angular_vel[i] = 0.0
+		_wheel_turning_speed[i] = 0.0
+		_wheel_forward_speed[i] = 0.0
 		wheel_long_grip_state[i] = 0.0
 		wheel_lat_grip_state[i] = 0.0
 		wheel_has_own_spin[i] = false
@@ -873,18 +1259,43 @@ func reset_to_transform(t: Transform3D) -> void:
 	steer_input = 0.0
 
 
+func _driven_rolling_speed() -> float:
+	# Скорость дороги под ведущими колёсами (без пробуксовки), рад/с на оси колеса.
+	var driven := _driven_wheel_indices()
+	var sum := 0.0
+	var n := 0
+	for i in driven:
+		if wheel_contact[i] and not wheel_has_own_spin[i]:
+			sum += _wheel_forward_speed[i] / maxf(wheel_radius, 0.001)
+			n += 1
+	return sum / float(n) if n > 0 else 0.0
+
+
 func _auto_shift_simple() -> void:
-	# Prototype convenience: simple auto up/down shift by RPM.
+	# Prototype convenience: simple auto up/down shift.
+	# Решение принимается по СКОРОСТИ ДОРОГИ под ведущими колёсами, а не по
+	# оборотам двигателя/вращению колёс: при пробуксовке engine_rpm улетает
+	# вверх и вызывает ложные переключения. В воздухе не переключаем вообще.
 	if debug_disable_auto_shift:
 		return
-	if not Settings.assist_auto_clutch:
-		return
+	# КПП автоматическая всегда (в VF водитель только выбирает направление);
+	# assist_auto_clutch не отключает переключения — это отдельный переключатель.
 	if current_gear <= 1:
 		return # N or R
+	var has_driven_contact := false
+	for i in _driven_wheel_indices():
+		if wheel_contact[i]:
+			has_driven_contact = true
+	if not has_driven_contact:
+		return # no shift in the air
+	var ratio := absf(_gear_ratio())
+	var rolling := _driven_rolling_speed()
+	var road_omega := absf(rolling)
+	var road_rpm := clampf(road_omega * ratio * 60.0 / TAU, idle_rpm, max_rpm)
 	var max_gear := gear_ratios.size() - 1
-	if engine_rpm > max_rpm - 300.0 and current_gear < max_gear:
+	if road_rpm > max_rpm - 300.0 and current_gear < max_gear:
 		shift_up()
-	elif engine_rpm < 1800.0 and current_gear > 2:
+	elif road_rpm < 1800.0 and current_gear > 2:
 		shift_down()
 
 func _m_reset(pos: Vector3, yaw: float = 0.0) -> void:
@@ -894,6 +1305,8 @@ func _m_reset(pos: Vector3, yaw: float = 0.0) -> void:
 	engine_rpm = idle_rpm
 	for i in wheel_angular_vel.size():
 		wheel_angular_vel[i] = 0.0
+		_wheel_turning_speed[i] = 0.0
+		_wheel_forward_speed[i] = 0.0
 		wheel_long_grip_state[i] = 0.0
 		wheel_lat_grip_state[i] = 0.0
 		wheel_has_own_spin[i] = false

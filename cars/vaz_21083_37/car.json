@@ -34,10 +34,36 @@
     "shift_time_sec": 0.4
   },
 
+  "differentials": {
+    "drive_share_front": 1.0,
+    "drive_share_rear": 0.0,
+    "limited_slip_front": 0.0,
+    "limited_slip_rear": 0.0,
+    "engine_inertia": 0.2
+  },
+
   "brakes": {
     "max_brake_torque": 850.0,
     "handbrake_torque": 1600.0,
-    "brake_bias_front": 0.68
+    "brake_bias_front": 0.68,
+    "brake_share_front": 0.68,
+    "brake_share_rear": 0.32,
+    "handbrake_share_front": 0.0,
+    "handbrake_share_rear": 1.0,
+    "anti_lock": 1.0
+  },
+
+  "tires": {
+    "longitudinal": { "keys": [[0.0, 0.0, 6.6667], [0.15, 1.0, 0.0], [1.0, 0.7, 0.0058]] },
+    "lateral": { "keys": [[0.0, 0.0, 15.75], [0.0667, 1.05, 0.0], [0.2, 1.0, 0.0], [1.0, 0.75, 0.0]] },
+    "longitudinal_relaxation_length": 0.01,
+    "lateral_relaxation_length": 0.007,
+    "surface_grip": 1.0
+  },
+
+  "steering": {
+    "min_turn_radius": 5.2,
+    "turn_center_z": 1.25
   },
 
   "suspension": {
@@ -48,9 +74,10 @@
       "torsion_damping": 900.0,
       "trailing_arm_length": 0.55,
       "track_width": 1.56,
-      "camber_gain": 0.35,
+      "camber_gain": 0.15,
       "camber_thrust_coeff": 0.12,
-      "bump_steer": 0.03
+      "bump_steer": 0.03,
+      "anti_lift_coeff": 0.15
     }
   },
 

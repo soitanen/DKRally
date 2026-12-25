@@ -10,6 +10,7 @@ var _font: Font
 var _rpm := 0.0
 var _gear := "N"
 var _speed_kmh := 0.0
+var _wheelspin_ratio := 0.0
 var _steer_raw := 0.0
 var _steer_actual := 0.0
 var _throttle_raw := 0.0
@@ -25,7 +26,53 @@ const SPEED_MAX := 180.0
 
 func _ready() -> void:
 	_build_ui()
+	_build_assist_panel()
 	call_deferred("_find_car")
+
+
+func _build_assist_panel() -> void:
+	# Панель ручного включения/выключения ассистов (все выключены по умолчанию).
+	var panel := PanelContainer.new()
+	panel.name = "AssistPanel"
+	panel.anchor_left = 1.0
+	panel.anchor_top = 0.0
+	panel.anchor_right = 1.0
+	panel.anchor_bottom = 0.0
+	panel.offset_left = -260.0
+	panel.offset_top = 16.0
+	panel.offset_right = -16.0
+	panel.offset_bottom = 264.0
+	panel.mouse_filter = Control.MOUSE_FILTER_STOP
+	add_child(panel)
+
+	var box := VBoxContainer.new()
+	box.name = "Assists"
+	panel.add_child(box)
+	var title := Label.new()
+	title.text = "Ассисты"
+	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	box.add_child(title)
+
+	var items := [
+		["Рулевой (steering)", "assist_steering"],
+		["Тяга (traction)", "assist_traction"],
+		["Дрифт (drift)", "assist_drift"],
+		["ABS (brakes)", "assist_abs"],
+		["Плавный руль", "assist_steering_help"],
+		["Плавные педали", "assist_pedal_ramps"],
+		["Автомат КПП", "assist_auto_clutch"],
+	]
+	for item in items:
+		var btn := CheckButton.new()
+		btn.text = str(item[0])
+		btn.button_pressed = bool(Settings.get(str(item[1])))
+		btn.toggled.connect(_on_assist_toggled.bind(str(item[1])))
+		box.add_child(btn)
+
+
+func _on_assist_toggled(pressed: bool, key: String) -> void:
+	Settings.set(key, pressed)
+	print("[HUD] assist %s = %s" % [key, str(pressed)])
 
 
 func _build_ui() -> void:
@@ -72,13 +119,19 @@ func _process(_delta: float) -> void:
 	if _car != null:
 		_rpm = float(_car.get_rpm()) if _car.has_method("get_rpm") else 0.0
 		_gear = str(_car.get_gear_label()) if _car.has_method("get_gear_label") else "N"
-		# Speed from gearbox output as requested.
+		# Спидометр показывает ВЫХОД КОРОБКИ ПЕРЕДАЧ (среднюю скорость
+		# ведущих колёс = скорость водила дифференциала), как и задумывалось.
+		# Бесконечной раскрутки быть не должно: дифференциал связывает колёса.
 		if _car.has_method("get_gearbox_speed_kmh"):
 			_speed_kmh = float(_car.get_gearbox_speed_kmh())
 		elif _car.has_method("get_speed_kmh"):
 			_speed_kmh = float(_car.get_speed_kmh())
 		else:
 			_speed_kmh = 0.0
+		# Отдельно индикатор пробуксовки: скорость вращения колёс выше скорости кузова.
+		_wheelspin_ratio = 0.0
+		if _car.has_method("get_speed_kmh"):
+			_wheelspin_ratio = _speed_kmh / maxf(float(_car.get_speed_kmh()), 3.0)
 
 		_steer_raw = float(_car.steer_input_raw) if "steer_input_raw" in _car else 0.0
 		_steer_actual = float(_car.steer_input) if "steer_input" in _car else 0.0
@@ -176,6 +229,12 @@ func _draw_speedometer(center: Vector2, radius: float) -> void:
 	var font := _font
 	var txt := "%d" % int(roundf(clampf(_speed_kmh, 0.0, 999.0)))
 	_root.draw_string(font, center + Vector2(-18, 44), txt, HORIZONTAL_ALIGNMENT_LEFT, -1, 28, Color(0.9, 0.95, 1.0, 1.0))
+	# Индикатор пробуксовки/вывешенного колеса: скорость вращения колёс
+	# значительно выше реальной скорости кузова.
+	if _wheelspin_ratio > 1.3:
+		var spin_txt := "ПРОБУКСОВКА x%.1f" % minf(_wheelspin_ratio, 99.0)
+		_root.draw_string(font, center + Vector2(-62, radius - 46), spin_txt,
+			HORIZONTAL_ALIGNMENT_LEFT, -1, 14, Color(1.0, 0.65, 0.2, 1.0))
 
 
 func _draw_input_panel(center: Vector2) -> void:

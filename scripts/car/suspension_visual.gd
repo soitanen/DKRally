@@ -16,6 +16,7 @@ const RAY_Y := 0.35         # высота рейкастов над начал�
 const AXLE_FRONT := -1.25
 const AXLE_REAR := 1.25
 
+var _car: Node3D
 var _pivots: Array[Node3D] = []
 var _parts: Array = []      # { node, a, b, radius, spring }
 var _mats: Dictionary = {}
@@ -29,6 +30,7 @@ func _ready() -> void:
 		car = car.get_parent()
 	if car == null:
 		return
+	_car = car as Node3D
 	var wheels := car.get_node("Wheels")
 	for wheel_name in ["FL", "FR", "RL", "RR"]:
 		var pivot := wheels.get_node_or_null(wheel_name + "/WheelPivot") as Node3D
@@ -93,9 +95,9 @@ func _side(index: int) -> float:
 
 
 func _hub(index: int) -> Vector3:
-	var s := _side(index)
-	var z := AXLE_FRONT if index < 2 else AXLE_REAR
-	return Vector3(s * TRACK_X, RAY_Y + _pivots[index].position.y, z)
+	# Берём реальное положение ступицы: у балки рейкаст компенсирует крен кузова,
+	# поэтому простая формула «позиция рейкаста + локальный y» уже неточна.
+	return _car.to_local(_pivots[index].global_position)
 
 
 func _hub_at(index: int, up: float, back: float, inward: float) -> Vector3:
